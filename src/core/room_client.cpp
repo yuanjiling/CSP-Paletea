@@ -294,14 +294,17 @@ void RoomClient::disconnect() {
     sendSpaceCv_.notify_all();
     SOCKET s = static_cast<SOCKET>(sock_.exchange(static_cast<uintptr_t>(INVALID_SOCKET), std::memory_order_acq_rel));
     if (s != INVALID_SOCKET) {
+        // Wake blocked send/recv first; defer closesocket until AFTER both threads exit (zero STATUS_INVALID_HANDLE!)
         shutdown(s, SD_BOTH);
-        closesocket(s);
     }
     if (sendThread_.joinable() && sendThread_.get_id() != std::this_thread::get_id()) {
         sendThread_.join();
     }
     if (recvThread_.joinable() && recvThread_.get_id() != std::this_thread::get_id()) {
         recvThread_.join();
+    }
+    if (s != INVALID_SOCKET) {
+        closesocket(s);
     }
     {
         std::lock_guard<std::mutex> lk(sendQueueMutex_);
@@ -629,11 +632,32 @@ uint16_t RoomClient::canvasHeight() const {
 }
 
 void RoomClient::recvLoop() {
+    auto recvCancellable = [this](SOCKET s, uint8_t* buf, size_t len) -> bool {
+        size_t got = 0;
+        while (got < len) {
+            if (!connected_.load(std::memory_order_acquire)) return false;
+            fd_set readSet;
+            FD_ZERO(&readSet);
+            FD_SET(s, &readSet);
+            timeval tv{};
+            tv.tv_sec  = 0;
+            tv.tv_usec = 50 * 1000;
+            int sel = select(0, &readSet, nullptr, nullptr, &tv);
+            if (sel < 0) return false;
+            if (sel == 0) continue;
+            int n = recv(s, reinterpret_cast<char*>(buf + got),
+                         static_cast<int>(std::min<size_t>(len - got, 65536)), 0);
+            if (n <= 0) return false;
+            got += static_cast<size_t>(n);
+        }
+        return true;
+    };
+
     uint8_t headerBuf[kWireHeaderSize];
-    while (connected_.load()) {
+    while (connected_.load(std::memory_order_acquire)) {
         SOCKET s = static_cast<SOCKET>(sock_.load(std::memory_order_acquire));
         if (s == INVALID_SOCKET) break;
-        if (!recvAll(s, headerBuf, kWireHeaderSize)) {
+        if (!recvCancellable(s, headerBuf, kWireHeaderSize)) {
             break;
         }
         Frame frame;
@@ -642,7 +666,7 @@ void RoomClient::recvLoop() {
         }
         if (frame.header.payloadSize > 0) {
             frame.payload.resize(frame.header.payloadSize);
-            if (!recvAll(s, frame.payload.data(), frame.header.payloadSize)) {
+            if (!recvCancellable(s, frame.payload.data(), frame.header.payloadSize)) {
                 break;
             }
         }

@@ -280,16 +280,58 @@ std::wstring getPaleteaConfigPathW() {
     return (dir / L"config.ini").wstring();
 }
 
-std::wstring loadSavedCreateServerW() {
+std::wstring loadConfigStrW(const wchar_t* section, const wchar_t* key, const wchar_t* defVal = L"") {
     wchar_t buf[256] = {};
     std::wstring ini = getPaleteaConfigPathW();
-    GetPrivateProfileStringW(L"Server", L"LastCreateServer", L"", buf, 255, ini.c_str());
+    GetPrivateProfileStringW(section, key, defVal, buf, 255, ini.c_str());
     return buf;
 }
 
-void saveCreateServerW(const std::wstring& addr) {
+void saveConfigStrW(const wchar_t* section, const wchar_t* key, const std::wstring& val) {
     std::wstring ini = getPaleteaConfigPathW();
-    WritePrivateProfileStringW(L"Server", L"LastCreateServer", addr.c_str(), ini.c_str());
+    WritePrivateProfileStringW(section, key, val.c_str(), ini.c_str());
+}
+
+std::wstring loadSavedCreateServerW() {
+    return loadConfigStrW(L"Server", L"LastCreateServer", L"");
+}
+
+void saveCreateServerW(const std::wstring& addr) {
+    saveConfigStrW(L"Server", L"LastCreateServer", addr);
+}
+
+std::wstring loadSavedNicknameW() {
+    return loadConfigStrW(L"User", L"LastNickname", L"");
+}
+
+void saveNicknameW(const std::wstring& nick) {
+    if (!nick.empty()) saveConfigStrW(L"User", L"LastNickname", nick);
+}
+
+std::wstring loadSavedJoinHostW() {
+    return loadConfigStrW(L"User", L"LastJoinHost", L"");
+}
+
+void saveJoinHostW(const std::wstring& host) {
+    saveConfigStrW(L"User", L"LastJoinHost", host);
+}
+
+uint16_t loadSavedPort(uint16_t fallbackPort) {
+    std::wstring s = loadConfigStrW(L"User", L"LastPort", L"");
+    int p = _wtoi(s.c_str());
+    return (p > 0 && p <= 65535) ? static_cast<uint16_t>(p) : fallbackPort;
+}
+
+void savePort(uint16_t port) {
+    if (port > 0) saveConfigStrW(L"User", L"LastPort", std::to_wstring(port));
+}
+
+bool loadSavedCreateOnRemoteServer() {
+    return loadConfigStrW(L"Server", L"CreateOnRemoteServer", L"0") == L"1";
+}
+
+void saveCreateOnRemoteServer(bool remote) {
+    saveConfigStrW(L"Server", L"CreateOnRemoteServer", remote ? L"1" : L"0");
 }
 
 uint64_t loadSavedHostToken(const std::string& roomKey) {
@@ -378,9 +420,21 @@ bool TeaDrawWindow::create(HINSTANCE hInst, const UILaunchOptions& opts) {
 
     if (!hwnd_) return false;
 
-    SetWindowTextW(editNick_, opts.nickname.c_str());
-    SetWindowTextW(editHost_, opts.host.c_str());
-    SetWindowTextW(editPort_, std::to_wstring(opts.port).c_str());
+    if (compactMode_) {
+        std::wstring savedNick = !opts.nickname.empty() ? opts.nickname : loadSavedNicknameW();
+        std::wstring savedHost = loadSavedJoinHostW();
+        uint16_t     savedPort = loadSavedPort(opts.port);
+        createOnRemoteServer_  = loadSavedCreateOnRemoteServer();
+
+        SetWindowTextW(editNick_, savedNick.c_str());
+        SetWindowTextW(editHost_, savedHost.c_str());
+        SetWindowTextW(editPort_, std::to_wstring(savedPort).c_str());
+        updateControlVisibility();
+    } else {
+        SetWindowTextW(editNick_, opts.nickname.c_str());
+        SetWindowTextW(editHost_, opts.host.c_str());
+        SetWindowTextW(editPort_, std::to_wstring(opts.port).c_str());
+    }
 
     ClientCallbacks cb;
     HWND targetHwnd = hwnd_;
@@ -5082,6 +5136,14 @@ void TeaDrawWindow::handleAsyncConnectResult(AsyncConnectResult* rawRes) {
         if (tok != 0) {
             saveHostToken(activeRemoteRoomKey_, tok);
         }
+        // Pre-fill Join fields & persist so if Host temporarily leaves (暂退), returning is 1 click!
+        {
+            std::string joinHostDisplay = assignedRid.empty() ? res->host : (res->host + "/" + assignedRid);
+            SetWindowTextW(editHost_, utf8ToWide(joinHostDisplay).c_str());
+            SetWindowTextW(editPort_, std::to_wstring(res->port).c_str());
+            saveJoinHostW(utf8ToWide(joinHostDisplay));
+            savePort(res->port);
+        }
 
         lastJoinHost_      = res->host;
         lastJoinPort_      = res->port;
@@ -5182,10 +5244,15 @@ void TeaDrawWindow::onCreateRoom() {
         return;
     }
     nickErrorHighlight_ = false;
+    saveNicknameW(utf8ToWide(nick));
+    saveCreateOnRemoteServer(createOnRemoteServer_);
     onDisconnect();
 
     int portVal = _wtoi(getControlTextW(editPort_).c_str());
     if (portVal <= 0 || portVal > 65535) portVal = kDefaultPort;
+    if (!createOnRemoteServer_) {
+        savePort(static_cast<uint16_t>(portVal));
+    }
 
     // Query currently focused CSP canvas live
     NativeCspDocumentInfo liveDoc{};
@@ -5386,6 +5453,7 @@ void TeaDrawWindow::onJoinRoom() {
         return;
     }
     nickErrorHighlight_ = false;
+    saveNicknameW(utf8ToWide(nick));
     onDisconnect();
 
     std::string rawHost = wideToUtf8(getControlTextW(editHost_));
@@ -5396,11 +5464,13 @@ void TeaDrawWindow::onJoinRoom() {
     if (host.empty()) host = "127.0.0.1";
     int portVal = parsedPort > 0 ? static_cast<int>(parsedPort) : _wtoi(getControlTextW(editPort_).c_str());
     if (portVal <= 0 || portVal > 65535) portVal = kDefaultPort;
+    std::string displayHost = roomId.empty() ? host : (host + "/" + roomId);
     if (parsedPort > 0) {
-        std::string displayHost = roomId.empty() ? host : (host + "/" + roomId);
         SetWindowTextW(editHost_, utf8ToWide(displayHost).c_str());
         SetWindowTextW(editPort_, std::to_wstring(portVal).c_str());
     }
+    saveJoinHostW(utf8ToWide(displayHost));
+    savePort(static_cast<uint16_t>(portVal));
     std::string password = wideToUtf8(getControlTextW(editPassword_));
 
     const std::string fullAddr = host + ":" + std::to_string(portVal) + (roomId.empty() ? "" : ("/" + roomId));
@@ -5679,6 +5749,7 @@ void TeaDrawWindow::handleReconnectResult(bool ok, const std::string& errMsg) {
 
 void TeaDrawWindow::onToggleCreateMode() {
     createOnRemoteServer_ = !createOnRemoteServer_;
+    saveCreateOnRemoteServer(createOnRemoteServer_);
     toastText_.clear();
     updateControlVisibility();
     if (createOnRemoteServer_ && editCreateServer_) {
@@ -6471,6 +6542,13 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_DESTROY:
+        if (compactMode_) {
+            std::wstring curNick = getControlTextW(editNick_);
+            if (!curNick.empty()) saveNicknameW(curNick);
+            std::wstring curSrv = getControlTextW(editCreateServer_);
+            if (!curSrv.empty()) saveCreateServerW(curSrv);
+            saveCreateOnRemoteServer(createOnRemoteServer_);
+        }
         cancelPendingAsyncConnect(true);
         cancelBaseProjectUpload();
         cancelAutoReconnect();

@@ -192,14 +192,14 @@ bool RoomServer::adoptSocketWithHello(PaleteaSocket sock, const Frame& helloFram
 
 void RoomServer::stop() {
     bool wasRunning = running_.exchange(false);
+    // Join acceptThread_ BEFORE closing listenSock_ so accept() never touches a closed handle!
+    if (acceptThread_.joinable()) {
+        acceptThread_.join();
+    }
     PaleteaSocket ls = static_cast<PaleteaSocket>(listenSock_);
     if (ls != kInvalidSocket) {
         listenSock_ = static_cast<uintptr_t>(kInvalidSocket);
-        shutdownPaleteaSocket(ls);
         closePaleteaSocket(ls);
-    }
-    if (acceptThread_.joinable()) {
-        acceptThread_.join();
     }
 
     std::vector<std::shared_ptr<ClientConn>> conns;
@@ -217,12 +217,20 @@ void RoomServer::stop() {
     for (auto& c : conns) {
         c->closed.store(true, std::memory_order_release);
         c->queueCv.notify_all();
-        c->closeSockOnce();
+        // Only shutdown here to wake blocked recv/send; clientLoop owns closesocket AFTER sendWorker joins
+        // so no thread can ever call Winsock on a closed handle (prevents Windows STATUS_INVALID_HANDLE!).
+        PaleteaSocket cs = c->loadSock();
+        if (cs != kInvalidSocket) {
+            shutdownPaleteaSocket(cs);
+        }
     }
     {
         std::unique_lock<std::mutex> lk(connsMutex_);
         connsCv_.wait(lk, [this]() { return activeClientLoops_ == 0; });
         activeConns_.clear();
+    }
+    for (auto& c : conns) {
+        c->closeSockOnce();
     }
     if (wasRunning) {
         boundPort_.store(0);
@@ -362,6 +370,8 @@ void RoomServer::acceptLoop() {
     while (running_.load()) {
         PaleteaSocket ls = static_cast<PaleteaSocket>(listenSock_);
         if (ls == kInvalidSocket) break;
+        int sel = waitSocketReadableMs(ls, 50);
+        if (sel <= 0) continue;
         sockaddr_in clientAddr{};
         socklen_t addrLen = sizeof(clientAddr);
         PaleteaSocket cs = accept(ls, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
@@ -457,11 +467,14 @@ void RoomServer::clientLoop(std::shared_ptr<ClientConn> conn, std::shared_ptr<Fr
         handleClientFrame(conn, *initialHello);
     }
 
+    auto shouldStop = [&]() {
+        return !running_.load(std::memory_order_acquire) || conn->closed.load(std::memory_order_acquire);
+    };
     uint8_t headerBuf[kWireHeaderSize];
-    while (running_.load() && !conn->closed.load(std::memory_order_acquire)) {
+    while (!shouldStop()) {
         PaleteaSocket s = conn->loadSock();
         if (s == kInvalidSocket) break;
-        if (!recvAllPaleteaSocket(s, headerBuf, kWireHeaderSize)) {
+        if (!recvAllPaleteaSocketWhile(s, headerBuf, kWireHeaderSize, shouldStop)) {
             break;
         }
         Frame frame;
@@ -470,7 +483,7 @@ void RoomServer::clientLoop(std::shared_ptr<ClientConn> conn, std::shared_ptr<Fr
         }
         if (frame.header.payloadSize > 0) {
             frame.payload.resize(frame.header.payloadSize);
-            if (!recvAllPaleteaSocket(s, frame.payload.data(), frame.header.payloadSize)) {
+            if (!recvAllPaleteaSocketWhile(s, frame.payload.data(), frame.header.payloadSize, shouldStop)) {
                 break;
             }
         }

@@ -23,6 +23,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -155,6 +156,55 @@ inline bool recvAllPaleteaSocket(PaleteaSocket s, uint8_t* data, size_t len) {
         got += static_cast<size_t>(n);
     }
     return true;
+}
+
+template <typename ShouldStopFn>
+inline bool recvAllPaleteaSocketWhile(PaleteaSocket s, uint8_t* data, size_t len, ShouldStopFn shouldStop) {
+    size_t got = 0;
+    while (got < len) {
+        if (shouldStop()) return false;
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(s, &readSet);
+        struct timeval tv{};
+        tv.tv_sec  = 0;
+        tv.tv_usec = 50 * 1000; // 50ms idle wakeup; 0us when data is ready
+#ifdef _WIN32
+        int sel = select(0, &readSet, nullptr, nullptr, &tv);
+#else
+        int sel = select(s + 1, &readSet, nullptr, nullptr, &tv);
+        if (sel < 0 && errno == EINTR) continue;
+#endif
+        if (sel < 0) return false;
+        if (sel == 0) continue;
+#ifdef _WIN32
+        int chunk = static_cast<int>((len - got) > 0x7FFFFFFF ? 0x7FFFFFFF : (len - got));
+        int n = recv(s, reinterpret_cast<char*>(data + got), chunk, 0);
+        if (n <= 0) return false;
+#else
+        ssize_t n = recv(s, reinterpret_cast<char*>(data + got), len - got, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+#endif
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+inline int waitSocketReadableMs(PaleteaSocket s, int timeoutMs) {
+    fd_set readSet;
+    FD_ZERO(&readSet);
+    FD_SET(s, &readSet);
+    struct timeval tv{};
+    tv.tv_sec  = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+#ifdef _WIN32
+    return select(0, &readSet, nullptr, nullptr, &tv);
+#else
+    int sel = select(s + 1, &readSet, nullptr, nullptr, &tv);
+    if (sel < 0 && errno == EINTR) return 0;
+    return sel;
+#endif
 }
 
 } // namespace cspdp

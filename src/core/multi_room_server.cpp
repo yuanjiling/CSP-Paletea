@@ -64,14 +64,13 @@ bool MultiRoomServer::start(const MultiRoomServerConfig& cfg, std::string* outEr
 
 void MultiRoomServer::stop() {
     bool wasRunning = running_.exchange(false);
+    if (acceptThread_.joinable()) {
+        acceptThread_.join();
+    }
     PaleteaSocket ls = static_cast<PaleteaSocket>(listenSock_);
     if (ls != kInvalidSocket) {
         listenSock_ = static_cast<uintptr_t>(kInvalidSocket);
-        shutdownPaleteaSocket(ls);
         closePaleteaSocket(ls);
-    }
-    if (acceptThread_.joinable()) {
-        acceptThread_.join();
     }
 
     // Wait for any brief handshake threads to finish before tearing down rooms
@@ -172,6 +171,8 @@ void MultiRoomServer::acceptLoop() {
     while (running_.load()) {
         PaleteaSocket ls = static_cast<PaleteaSocket>(listenSock_);
         if (ls == kInvalidSocket) break;
+        int sel = waitSocketReadableMs(ls, 50);
+        if (sel <= 0) continue;
         sockaddr_in clientAddr{};
         socklen_t addrLen = sizeof(clientAddr);
         PaleteaSocket cs = accept(ls, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
