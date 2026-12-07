@@ -1,0 +1,60 @@
+# Build outputs and release packages
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+/dist/
+/CMakeFiles/
+/CMakeCache.txt
+/CMakeUserPresets.json
+/cmake_install.cmake
+/CTestTestfile.cmake
+/compile_commands.json
+/Testing/
+/.ninja_deps
+/.ninja_log
+/.vs/
+*.vcxproj.user
+*.suo
+/*.obj
+/*.pdb
+/*.idb
+/*.ilk
+/CSPDrawpilePlugin.dll
+/CSPDrawpilePlugin.exp
+/CSPDrawpilePlugin.lib
+/CSPDrawpileClient.exe
+/csp_drawpile_tests.exe
+/csp_locator_probe.exe
+/CSPPaleteaPlugin.dll
+/CSPPaleteaPlugin.exp
+/CSPPaleteaPlugin.lib
+/CSPPaleteaClient.exe
+/CSPPaleteaServer.exe
+/csp_paletea_tests.exe
+
+# Local one-click helpers
+/run_dual_test.bat
+/run_peer2_simulator.bat
+/install_to_csp.bat
+/package_for_friend.bat
+
+# Optional local checkout of the external build dependency
+/third_party/CSP-Smooth-Color/
+
+# Local sync, test, and probe outputs
+/test_sync_out/
+/csp_sync_layers/
+/CSPDrawpile_Exports/
+/CSPDrawpile_Projects/
+/CSPDrawpile.log
+/CSPPaletea_Projects/
+/CSPPaletea.log
+/*.dmp
+/work/canvas-probe/
+__pycache__/
+
+# File manager metadata
+Thumbs.db
+Desktop.ini
+.DS_Store

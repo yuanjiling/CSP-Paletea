@@ -1,0 +1,22 @@
+{
+  "default": {
+    "TriglavCanvasCommit": {
+      "rva": "0x0",
+      "aob": ""
+    },
+    "TriglavBrushStrokeEnd": {
+      "rva": "0x0",
+      "aob": ""
+    }
+  },
+  "5.0.0.0": {
+    "TriglavCanvasCommit": {
+      "rva": "0x0",
+      "aob": ""
+    },
+    "TriglavBrushStrokeEnd": {
+      "rva": "0x0",
+      "aob": ""
+    }
+  }
+}

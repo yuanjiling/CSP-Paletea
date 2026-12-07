@@ -1,0 +1,4 @@
+LIBRARY CSPPaleteaPlugin
+EXPORTS
+    TriglavPluginCall
+    CSPPaletea_RunStandalone
