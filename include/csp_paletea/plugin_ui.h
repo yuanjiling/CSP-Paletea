@@ -316,7 +316,6 @@ private:
 
     uint32_t activeLayerId_ = 0;          // Currently selected layer in the layer list
     uint32_t publishLayerId_ = 0;         // Local user's own layer used by CSP LiveRender flush
-    bool     userSelectedLayerManually_ = false;
     bool     selectNextCreatedLayer_    = false;
     std::atomic<bool> canvasDirtyQueued_{false};
     std::vector<LayerMeta> cachedLayers_;

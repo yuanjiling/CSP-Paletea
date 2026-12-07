@@ -1045,25 +1045,25 @@ bool CspNativeBridge::selectNativeLayer(const NativeCspLayerInfo& layer, bool se
 
         uintptr_t refPtr = *reinterpret_cast<const uintptr_t*>(base + 0x1D8);
         if (!isPtrValid(refPtr + 8, 4) || !isPtrValid(layer.ptrRef + 8, 4)) return false;
-        InterlockedIncrement(reinterpret_cast<LONG*>(refPtr + 8));
-        InterlockedIncrement(reinterpret_cast<LONG*>(layer.ptrRef + 8));
-
         uintptr_t param1[2]{};
         param1[0] = *reinterpret_cast<const uintptr_t*>(base + 0x1D0);
         if (!isPtrValid(param1[0] + 0x30)) return false;
         param1[1] = *reinterpret_cast<const uintptr_t*>(param1[0] + 0x30);
 
+        InterlockedIncrement(reinterpret_cast<LONG*>(refPtr + 8));
+        InterlockedIncrement(reinterpret_cast<LONG*>(layer.ptrRef + 8));
         struct NativeLayerRef { uintptr_t ptr; uintptr_t ref; };
         NativeLayerRef target{layer.ptr, layer.ptrRef};
 
         using SelectFn = void*(*)(void*, void*, void*, void*);
         reinterpret_cast<SelectFn>(addrSelectLayerFunc_)(
             param1, &target, reinterpret_cast<void*>(static_cast<uintptr_t>(select ? 1 : 0)), nullptr);
-        return true;
+        if (!select) return true;
+        NativeCspLayerInfo current{};
+        if (getCurrentLayer(current) && current.ptr == layer.ptr) return true;
     }
 
-    // Multi-version fallback when CSPAddrTable.json does not match this CSP build:
-    // step through CSP's built-in Select Upper/Lower Layer commands until target layer is active.
+    // Use CSP's Select Upper/Lower Layer commands when the direct call cannot activate the layer.
     if (select && selectUpCommandFallback_ && selectDownCommandFallback_) {
         auto all = listAllLayersRecursive();
         NativeCspLayerInfo cur{};
@@ -1079,7 +1079,9 @@ bool CspNativeBridge::selectNativeLayer(const NativeCspLayerInfo& layer, bool se
         const bool goUp = (curIdx < 0) ? true : (curIdx < tgtIdx);
         const int maxSteps = static_cast<int>(all.size()) + 4;
         auto tryWalk = [&](bool up) -> bool {
-            uintptr_t lastPtr = cur.ptr;
+            NativeCspLayerInfo current{};
+            if (!getCurrentLayer(current)) return false;
+            uintptr_t lastPtr = current.ptr;
             for (int step = 0; step < maxSteps; ++step) {
                 bool ok = up ? selectUpCommandFallback_() : selectDownCommandFallback_();
                 if (!ok) return false;

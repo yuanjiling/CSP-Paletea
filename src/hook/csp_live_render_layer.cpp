@@ -397,13 +397,15 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
             } else if (!layerMoveDnToken && (matchesStr(strRva, "layerorderdown") || matchesStr(strRva, "layermovedown"))) {
                 layerMoveDnToken = tokPtr;
                 writeLiveLog("Located dynamic layerorderdown command token!");
-            } else if (!layerSelectUpToken && (matchesStr(strRva, "layerselectupper") ||
+            } else if (!layerSelectUpToken && (matchesStr(strRva, "layerselectupperlayer") ||
+                                               matchesStr(strRva, "layerselectupper") ||
                                                matchesStr(strRva, "layerselectup") ||
                                                matchesStr(strRva, "selectupperlayer") ||
                                                matchesStr(strRva, "layerup"))) {
                 layerSelectUpToken = tokPtr;
                 writeLiveLog("Located dynamic layer-select-up command token!");
-            } else if (!layerSelectDnToken && (matchesStr(strRva, "layerselectlower") ||
+            } else if (!layerSelectDnToken && (matchesStr(strRva, "layerselectlowerlayer") ||
+                                               matchesStr(strRva, "layerselectlower") ||
                                                matchesStr(strRva, "layerselectdown") ||
                                                matchesStr(strRva, "selectlowerlayer") ||
                                                matchesStr(strRva, "layerdown"))) {

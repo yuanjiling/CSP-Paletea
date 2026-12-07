@@ -285,6 +285,18 @@ void writeUiLog(const std::string& msg) {
     }
 }
 
+void restoreNativeLayerSelection(CspNativeBridge& native, const NativeCspLayerInfo& previous,
+                                 uint32_t roomLayerId) {
+    if (previous.ptr == 0 || native.selectNativeLayer(previous)) return;
+
+    NativeCspLayerInfo current{};
+    native.getCurrentLayer(current);
+    writeUiLog("remoteLayerCreate: could not restore active layer rid=" + std::to_string(roomLayerId) +
+               " csp=" + native.cspVersion() +
+               " previous=" + std::to_string(previous.ptr) +
+               " current=" + std::to_string(current.ptr));
+}
+
 std::wstring getPaleteaConfigPathW() {
     wchar_t base[MAX_PATH] = {};
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base)) || !base[0]) {
@@ -2143,8 +2155,12 @@ void TeaDrawWindow::syncNativeCspLayers() {
             syncedRoomLayerIds_.insert(rl.layerId);
             if (rl.ownerUserId != myUid) {
                 ++pendingRemoteLayersToCreateInCsp_;
-                CspProcessBridge::instance().runOnCspMainThread([]() {
-                    CspNativeBridge::instance().createNativeLayer();
+                CspProcessBridge::instance().runOnCspMainThread([roomLayerId = rl.layerId]() {
+                    auto& native = CspNativeBridge::instance();
+                    NativeCspLayerInfo previous{};
+                    native.getCurrentLayer(previous);
+                    native.createNativeLayer();
+                    restoreNativeLayerSelection(native, previous, roomLayerId);
                 });
             }
         }
@@ -2181,8 +2197,7 @@ void TeaDrawWindow::refreshLayerList() {
         activeLayerId_ = newestOwnLayerId;
         publishLayerId_ = newestOwnLayerId;
         selectNextCreatedLayer_ = false;
-        userSelectedLayerManually_ = true;
-    } else if (!userSelectedLayerManually_ || !activeExists || activeLayerId_ == 0) {
+    } else if (!activeExists || activeLayerId_ == 0) {
         if (firstOwnLayerId != 0) {
             activeLayerId_ = firstOwnLayerId;
         } else if (firstRasterLayerId != 0) {
@@ -3792,15 +3807,24 @@ void TeaDrawWindow::syncDirectNativeLayers() {
         std::string roomName     = rl.name;
         std::string targetPath   = rl.treePath;
         HWND uiHwnd              = hwnd_;
+        const uint64_t sessionGen = directSessionGen_.load(std::memory_order_acquire);
 
-        CspProcessBridge::instance().runOnCspMainThread([this, targetRid, isOwnLayer, isFolderLayer, targetParentRid,
+        const bool posted = CspProcessBridge::instance().runOnCspMainThread([this, targetRid, isOwnLayer, isFolderLayer, targetParentRid,
                                                          targetParentNativePtr, targetParentNativeCtrl,
                                                          initVis, initClip, initLock,
                                                          initMaskVis, initOp, initBm, creatorNick, roomName,
                                                          targetPath, bindExistingFirstOwn,
-                                                         cw, ch, uiHwnd]() {
+                                                         cw, ch, uiHwnd, sessionGen, boundDocSnapForSync]() {
+            if (sessionGen != directSessionGen_.load(std::memory_order_acquire)) return;
             auto& native = CspNativeBridge::instance();
             auto& direct = CspDirectRasterBridge::instance();
+
+            if ((boundDocSnapForSync != 0 && native.getCurrentDocumentRootPtr() != boundDocSnapForSync) ||
+                (!isOwnLayer && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) {
+                std::lock_guard<std::mutex> lk(directSyncMutex_);
+                creatingNativeForRoom_.erase(targetRid);
+                return;
+            }
 
             NativeCspLayerInfo boundInfo{};
             bool gotBound = false;
@@ -3936,15 +3960,12 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                                     pos = nextPos;
                                 }
                             }
-                            if (restoredFolderOpen && !prevTargetFolderOpen) {
-                                native.setNativeFolderOpen(targetParentNativePtr, false);
-                            }
-                            // For other peers' layers/folders, immediately restore the user's own drawing layer!
-                            if (!isOwnLayer && hadPrev) {
-                                native.selectNativeLayer(prevLayer, true);
-                            }
-                        } else if (restoredFolderOpen && !prevTargetFolderOpen) {
+                        }
+                        if (restoredFolderOpen && !prevTargetFolderOpen) {
                             native.setNativeFolderOpen(targetParentNativePtr, false);
+                        }
+                        if (!isOwnLayer) {
+                            restoreNativeLayerSelection(native, prevLayer, targetRid);
                         }
                     };
 
@@ -4060,6 +4081,10 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                 PostMessageW(uiHwnd, WM_APP_LAYERS_DIRTY, 0, 0);
             }
         });
+        if (!posted) {
+            std::lock_guard<std::mutex> lk(directSyncMutex_);
+            creatingNativeForRoom_.erase(targetRid);
+        }
     }
 }
 
@@ -6698,7 +6723,6 @@ void TeaDrawWindow::onDisconnect() {
     server_.stop();
     activeLayerId_ = 0;
     publishLayerId_ = 0;
-    userSelectedLayerManually_ = false;
     selectNextCreatedLayer_ = false;
     canvasDirtyQueued_.store(false, std::memory_order_relaxed);
     knownNativeLayerPtrs_.clear();
@@ -7005,7 +7029,6 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 LRESULT data = SendMessageW(listLayers_, LB_GETITEMDATA, sel, 0);
                 if (data != LB_ERR && data > 0) {
                     activeLayerId_ = static_cast<uint32_t>(data);
-                    userSelectedLayerManually_ = true;
                     // If user selected one of their OWN layers in CSP, also publish future tiles there
                     const uint8_t myUid = client_.localUserId();
                     for (const auto& m : cachedLayers_) {
