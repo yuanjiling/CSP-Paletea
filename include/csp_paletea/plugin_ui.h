@@ -2,6 +2,7 @@
 
 #include "csp_paletea/csp_native_bridge.h"
 #include "csp_paletea/file_sync_bridge.h"
+#include "csp_paletea/layer_order_sync.h"
 #include "csp_paletea/room_client.h"
 #include "csp_paletea/room_server.h"
 #include "csp_paletea/shared_layer_undo_guard.h"
@@ -73,6 +74,8 @@ private:
         std::vector<uint8_t> lastSyncedRGBA;
         SharedLayerUndoGuard undoGuard;
         int  prevExtL = 0, prevExtT = 0, prevExtR = 0, prevExtB = 0;
+        bool isFolder         = false;
+        uint32_t lastParentLayerId = 0;
         bool lastVisible      = true;
         bool lastLocked       = false;
         bool lastClippingMask = false;
@@ -80,6 +83,7 @@ private:
         uint8_t lastOpacity   = 255;
         uint8_t lastBlendMode = 0;
         uint64_t writeSeq = 0;
+        uint64_t localMetaPendingUntilTick = 0; // RTT guard: prevents stale room metadata from reverting local eyeball/opacity edits!
     };
     struct DirectReadPayload {
         uint32_t roomLayerId = 0;
@@ -332,6 +336,8 @@ private:
         uintptr_t nativePtr   = 0;
         uintptr_t nativeCtrl  = 0;
         std::string nativeNameUtf8;
+        bool      isFolder    = false;
+        uint32_t  lastParentLayerId = 0;
         bool      wasOwnLayer = false;
         std::vector<uint8_t> lastSyncedRGBA;
         SharedLayerUndoGuard undoGuard;
@@ -344,13 +350,14 @@ private:
     std::unordered_set<uint32_t>                      locallyDeletedRoomLayers_;
     std::unordered_set<uint32_t>                      deferredUndoRestoreLayers_;
     std::unordered_set<uint32_t>                      skipNativeRoomLayers_; // e.g. __BASE_PREVIEW__ (never create native CSP copy!)
+    std::unordered_set<uintptr_t>                     skippedInitialFolders_; // Pre-existing folders in huge projects not auto-imported
     std::unordered_set<uintptr_t>                     pendingInitialPushPtrs_;
     uintptr_t                                         boundDocRootPtr_ = 0;
     uintptr_t                                         autoPaperLayerPtr_ = 0;
     bool                                              pendingHostImportPending_ = false;
     uint16_t                                          pendingHostImportW_ = 0;
     uint16_t                                          pendingHostImportH_ = 0;
-    std::vector<uint32_t>                             lastSyncedRoomOrder_;
+    LayerOrderSyncState                               layerOrderSync_;
     struct FailedRemoteWriteRect {
         uint32_t layerId = 0;
         uint16_t x = 0, y = 0, w = 0, h = 0;
@@ -358,8 +365,10 @@ private:
     };
     std::deque<FailedRemoteWriteRect>                 failedRemoteWriteRects_;
     struct PendingLocalNativeLayer {
-        uintptr_t   ptr    = 0;
-        uintptr_t   ptrRef = 0;
+        uintptr_t   ptr           = 0;
+        uintptr_t   ptrRef        = 0;
+        bool        isFolder      = false;
+        uint32_t    parentLayerId = 0;
         std::string nameUtf8;
         std::string treePath;
     };

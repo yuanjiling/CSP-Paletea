@@ -168,16 +168,22 @@ void CspNativeBridge::setDynamicFallbacks(uintptr_t controllerRootAddr,
                                           std::function<bool()> createLayerViaCommand,
                                           std::function<bool()> deleteLayerViaCommand,
                                           std::function<bool()> moveUpViaCommand,
-                                          std::function<bool()> moveDownViaCommand) {
+                                          std::function<bool()> moveDownViaCommand,
+                                          std::function<bool()> selectUpViaCommand,
+                                          std::function<bool()> selectDownViaCommand,
+                                          std::function<bool()> createFolderViaCommand) {
     if (controllerRootAddr != 0) {
         if (addrCanvasSizeBase_ == 0) addrCanvasSizeBase_ = controllerRootAddr;
         if (addrLayerBase_ == 0)      addrLayerBase_      = controllerRootAddr;
         initialized_ = true;
     }
-    if (createLayerViaCommand) createLayerCommandFallback_ = std::move(createLayerViaCommand);
-    if (deleteLayerViaCommand) deleteLayerCommandFallback_ = std::move(deleteLayerViaCommand);
-    if (moveUpViaCommand)      moveUpCommandFallback_      = std::move(moveUpViaCommand);
-    if (moveDownViaCommand)    moveDownCommandFallback_    = std::move(moveDownViaCommand);
+    if (createLayerViaCommand)  createLayerCommandFallback_  = std::move(createLayerViaCommand);
+    if (createFolderViaCommand) createFolderCommandFallback_ = std::move(createFolderViaCommand);
+    if (deleteLayerViaCommand)  deleteLayerCommandFallback_  = std::move(deleteLayerViaCommand);
+    if (moveUpViaCommand)       moveUpCommandFallback_       = std::move(moveUpViaCommand);
+    if (moveDownViaCommand)     moveDownCommandFallback_     = std::move(moveDownViaCommand);
+    if (selectUpViaCommand)     selectUpCommandFallback_     = std::move(selectUpViaCommand);
+    if (selectDownViaCommand)   selectDownCommandFallback_   = std::move(selectDownViaCommand);
 }
 
 bool CspNativeBridge::getCurrentCanvasSize(uint32_t& outW, uint32_t& outH) const {
@@ -289,9 +295,11 @@ bool CspNativeBridge::readLayerAt(uintptr_t ptr, uintptr_t ptrRef, NativeCspLaye
     out.ptrRef   = ptrRef;
     out.selected = ((*reinterpret_cast<const uint8_t*>(ptr + 0x16C)) & 0x1) != 0;
     out.visible  = ((*reinterpret_cast<const uint8_t*>(ptr + 0x170)) & 0x1) != 0;
-    out.locked   = ((*reinterpret_cast<const uint8_t*>(ptr + 0x174)) & 0x1) != 0;
-    out.isGroup  = ((*reinterpret_cast<const uint8_t*>(ptr + 0x1BC)) & 0x1) != 0;
-    out.opacity  = *reinterpret_cast<const uint16_t*>(ptr + 0x1A0) & 0x1FFu;
+    out.locked      = ((*reinterpret_cast<const uint8_t*>(ptr + 0x174)) & 0x1) != 0;
+    const uint8_t grpFlags = *reinterpret_cast<const uint8_t*>(ptr + 0x1BC);
+    out.isGroup     = (grpFlags & 0x1) != 0;
+    out.isGroupOpen = out.isGroup && ((grpFlags & 0x10) == 0);
+    out.opacity     = *reinterpret_cast<const uint16_t*>(ptr + 0x1A0) & 0x1FFu;
     out.effectiveVisible = out.visible;
     out.effectiveOpacity = (out.opacity >= 256) ? 255 : static_cast<uint8_t>(out.opacity);
 
@@ -372,11 +380,12 @@ std::vector<NativeCspLayerInfo> CspNativeBridge::listAllLayersRecursive() const 
     if (roots.empty()) return out;
 
     auto collectChildren = [&](auto& selfRef, NativeCspLayerInfo node, const std::string& parentPath,
-                               size_t siblingIdx, int depth, bool parentVis, uint32_t parentOp) -> void {
+                               uintptr_t parentPtr, size_t siblingIdx, int depth, bool parentVis, uint32_t parentOp) -> void {
         if (depth > 16 || out.size() >= 1024) return;
         std::string seg = std::to_string(siblingIdx) + ":" + node.nameUtf8;
-        node.treePath = parentPath.empty() ? seg : (parentPath + "/" + seg);
-        node.depth    = depth;
+        node.treePath  = parentPath.empty() ? seg : (parentPath + "/" + seg);
+        node.parentPtr = parentPtr;
+        node.depth     = depth;
         const bool effVis = parentVis && node.visible;
         const uint32_t ownOp = (node.opacity >= 256) ? 255u : static_cast<uint32_t>(node.opacity);
         const uint32_t effOp = (parentOp * ownOp + 127u) / 255u;
@@ -401,13 +410,13 @@ std::vector<NativeCspLayerInfo> CspNativeBridge::listAllLayersRecursive() const 
             uintptr_t rPtr = *reinterpret_cast<const uintptr_t*>(slot + sizeof(uintptr_t));
             NativeCspLayerInfo child;
             if (readLayerAt(lPtr, rPtr, child)) {
-                selfRef(selfRef, std::move(child), myPath, i, depth + 1, effVis, effOp);
+                selfRef(selfRef, std::move(child), myPath, nodePtr, i, depth + 1, effVis, effOp);
             }
         }
     };
 
     for (size_t i = 0; i < roots.size(); ++i) {
-        collectChildren(collectChildren, std::move(roots[i]), "", i, 0, true, 255u);
+        collectChildren(collectChildren, std::move(roots[i]), "", 0, i, 0, true, 255u);
     }
     return out;
 }
@@ -955,7 +964,38 @@ bool safeInvokeMoveOrderFunc(uintptr_t layerBaseAddr, uintptr_t moveFuncAddr,
     }
 }
 
+bool safeSetFolderOpenFlag(uintptr_t folderPtr, bool open) {
+    if (!CspNativeBridge::isPtrValid(folderPtr + 0x1BC, 1)) return false;
+    __try {
+        auto* pFlag = reinterpret_cast<uint8_t*>(folderPtr + 0x1BC);
+        if (((*pFlag) & 0x01) == 0) return false; // Not a Layer Folder
+        if (open) {
+            *pFlag &= static_cast<uint8_t>(~0x10u);
+        } else {
+            *pFlag |= 0x10u;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 } // namespace
+
+bool CspNativeBridge::canCreateNativeFolder() const {
+    return static_cast<bool>(createFolderCommandFallback_);
+}
+
+bool CspNativeBridge::createNativeFolder() const {
+    if (createFolderCommandFallback_) {
+        return createFolderCommandFallback_();
+    }
+    return false;
+}
+
+bool CspNativeBridge::setNativeFolderOpen(uintptr_t folderPtr, bool open) const {
+    return safeSetFolderOpenFlag(folderPtr, open);
+}
 
 bool CspNativeBridge::deleteNativeLayer() const {
     if (deleteLayerCommandFallback_) {
@@ -984,30 +1024,77 @@ bool CspNativeBridge::moveNativeLayerDown() const {
     return false;
 }
 
+bool CspNativeBridge::canSelectNativeLayer() const {
+    if (addrLayerBase_ && addrSelectLayerFunc_) return true;
+    return static_cast<bool>(selectUpCommandFallback_) && static_cast<bool>(selectDownCommandFallback_);
+}
+
 bool CspNativeBridge::selectNativeLayer(const NativeCspLayerInfo& layer, bool select) const {
-    if (!addrLayerBase_ || !addrSelectLayerFunc_ || !layer.ptr || !layer.ptrRef) return false;
-    if (!isPtrValid(addrLayerBase_)) return false;
+    if (!layer.ptr) return false;
+    if (select) {
+        NativeCspLayerInfo cur{};
+        if (getCurrentLayer(cur) && cur.ptr == layer.ptr) {
+            return true;
+        }
+    }
+    if (addrLayerBase_ && addrSelectLayerFunc_ && layer.ptrRef) {
+        if (!isPtrValid(addrLayerBase_)) return false;
 
-    uintptr_t base = *reinterpret_cast<const uintptr_t*>(addrLayerBase_);
-    if (!isPtrValid(base + 0x1D8)) return false;
+        uintptr_t base = *reinterpret_cast<const uintptr_t*>(addrLayerBase_);
+        if (!isPtrValid(base + 0x1D8)) return false;
 
-    uintptr_t refPtr = *reinterpret_cast<const uintptr_t*>(base + 0x1D8);
-    if (!isPtrValid(refPtr + 8, 4) || !isPtrValid(layer.ptrRef + 8, 4)) return false;
-    InterlockedIncrement(reinterpret_cast<LONG*>(refPtr + 8));
-    InterlockedIncrement(reinterpret_cast<LONG*>(layer.ptrRef + 8));
+        uintptr_t refPtr = *reinterpret_cast<const uintptr_t*>(base + 0x1D8);
+        if (!isPtrValid(refPtr + 8, 4) || !isPtrValid(layer.ptrRef + 8, 4)) return false;
+        InterlockedIncrement(reinterpret_cast<LONG*>(refPtr + 8));
+        InterlockedIncrement(reinterpret_cast<LONG*>(layer.ptrRef + 8));
 
-    uintptr_t param1[2]{};
-    param1[0] = *reinterpret_cast<const uintptr_t*>(base + 0x1D0);
-    if (!isPtrValid(param1[0] + 0x30)) return false;
-    param1[1] = *reinterpret_cast<const uintptr_t*>(param1[0] + 0x30);
+        uintptr_t param1[2]{};
+        param1[0] = *reinterpret_cast<const uintptr_t*>(base + 0x1D0);
+        if (!isPtrValid(param1[0] + 0x30)) return false;
+        param1[1] = *reinterpret_cast<const uintptr_t*>(param1[0] + 0x30);
 
-    struct NativeLayerRef { uintptr_t ptr; uintptr_t ref; };
-    NativeLayerRef target{layer.ptr, layer.ptrRef};
+        struct NativeLayerRef { uintptr_t ptr; uintptr_t ref; };
+        NativeLayerRef target{layer.ptr, layer.ptrRef};
 
-    using SelectFn = void*(*)(void*, void*, void*, void*);
-    reinterpret_cast<SelectFn>(addrSelectLayerFunc_)(
-        param1, &target, reinterpret_cast<void*>(static_cast<uintptr_t>(select ? 1 : 0)), nullptr);
-    return true;
+        using SelectFn = void*(*)(void*, void*, void*, void*);
+        reinterpret_cast<SelectFn>(addrSelectLayerFunc_)(
+            param1, &target, reinterpret_cast<void*>(static_cast<uintptr_t>(select ? 1 : 0)), nullptr);
+        return true;
+    }
+
+    // Multi-version fallback when CSPAddrTable.json does not match this CSP build:
+    // step through CSP's built-in Select Upper/Lower Layer commands until target layer is active.
+    if (select && selectUpCommandFallback_ && selectDownCommandFallback_) {
+        auto all = listAllLayersRecursive();
+        NativeCspLayerInfo cur{};
+        if (!getCurrentLayer(cur) || all.empty()) return false;
+        int curIdx = -1, tgtIdx = -1;
+        for (int i = 0; i < static_cast<int>(all.size()); ++i) {
+            if (all[i].ptr == cur.ptr) curIdx = i;
+            if (all[i].ptr == layer.ptr) tgtIdx = i;
+        }
+        if (tgtIdx < 0) return false;
+        if (curIdx == tgtIdx) return true;
+
+        const bool goUp = (curIdx < 0) ? true : (curIdx < tgtIdx);
+        const int maxSteps = static_cast<int>(all.size()) + 4;
+        auto tryWalk = [&](bool up) -> bool {
+            uintptr_t lastPtr = cur.ptr;
+            for (int step = 0; step < maxSteps; ++step) {
+                bool ok = up ? selectUpCommandFallback_() : selectDownCommandFallback_();
+                if (!ok) return false;
+                NativeCspLayerInfo now{};
+                if (!getCurrentLayer(now) || now.ptr == 0) return false;
+                if (now.ptr == layer.ptr) return true;
+                if (now.ptr == lastPtr) return false;
+                lastPtr = now.ptr;
+            }
+            return false;
+        };
+        if (tryWalk(goUp)) return true;
+        return tryWalk(!goUp);
+    }
+    return false;
 }
 
 } // namespace cspdp

@@ -135,6 +135,8 @@ struct LayerMeta {
     bool        allowOthersEdit = true;  // Enables mutual editing on each other's layers!
     bool        clippingMask    = false; // CSP Clipping Mask ("剪贴到下一图层", +0x178 bit 0)
     bool        maskVisible     = false; // CSP Layer Mask enabled/visible (+0x170 bit 1)
+    bool        isFolder        = false; // CSP Layer Folder ("图层组", +0x1BC bit 0)
+    uint32_t    parentLayerId   = 0;     // 0 = root level; non-zero = room layerId of parent Layer Folder
     std::string name;
     std::string treePath;                // Optional deterministic CSP folder/layer path (e.g. "0:Folder/1:LineArt")
 };

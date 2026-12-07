@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <unordered_set>
 
 namespace cspdp {
 
@@ -20,6 +21,23 @@ uint32_t pickPeerColor(uint8_t userId) {
         0xFFD4E157  // Lime
     };
     return kPalette[(userId - 1) % (sizeof(kPalette) / sizeof(kPalette[0]))];
+}
+
+uint32_t parseDisplayNumberForPrefix(const std::string& name, const char* prefix) {
+    const size_t n = std::strlen(prefix);
+    if (name.size() <= n || name.compare(0, n, prefix) != 0) return 0;
+    size_t i = n;
+    uint32_t val = 0;
+    bool hasDigit = false;
+    while (i < name.size() && name[i] >= '0' && name[i] <= '9') {
+        hasDigit = true;
+        if (val > 1000000u) return 0;
+        val = val * 10u + static_cast<uint32_t>(name[i] - '0');
+        ++i;
+    }
+    if (!hasDigit || val == 0) return 0;
+    if (i < name.size() && name[i] != ' ' && name[i] != '(') return 0;
+    return val;
 }
 
 } // namespace
@@ -513,6 +531,26 @@ void RoomServer::clientLoop(std::shared_ptr<ClientConn> conn, std::shared_ptr<Fr
     connsCv_.notify_all();
 }
 
+uint32_t RoomServer::nextAvailableDisplayNumberLocked(bool isFolder) const {
+    std::unordered_set<uint32_t> used;
+    for (const Layer& l : canvas_.layers()) {
+        if (l.meta.isFolder != isFolder) continue;
+        uint32_t num = 0;
+        if (isFolder) {
+            num = parseDisplayNumberForPrefix(l.meta.name, "文件夹 ");
+            if (num == 0) num = parseDisplayNumberForPrefix(l.meta.name, "图层组 ");
+            if (num == 0) num = parseDisplayNumberForPrefix(l.meta.name, "Folder ");
+        } else {
+            num = parseDisplayNumberForPrefix(l.meta.name, "图层 ");
+            if (num == 0) num = parseDisplayNumberForPrefix(l.meta.name, "Layer ");
+        }
+        if (num > 0) used.insert(num);
+    }
+    uint32_t candidate = 1;
+    while (used.count(candidate) > 0) ++candidate;
+    return candidate;
+}
+
 void RoomServer::removeClient(uint8_t userId) {
     std::lock_guard<std::mutex> lock(stateMutex_);
     auto it = clients_.find(userId);
@@ -724,7 +762,7 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
             lm.visible = true;
             lm.locked = false;
             lm.allowOthersEdit = true; // Others can also draw on this layer!
-            lm.name = "图层 " + std::to_string(lm.layerId) + " (" + nickname + ")";
+            lm.name = "图层 " + std::to_string(nextAvailableDisplayNumberLocked(false)) + " (" + nickname + ")";
             canvas_.createLayer(lm);
 
             Frame lc;
@@ -893,13 +931,22 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
         if (!decodeLayerMeta(frame.payload, meta)) break;
         meta.layerId = nextLayerId_++;
         meta.ownerUserId = uid;
+        if (meta.parentLayerId != 0) {
+            const Layer* parent = canvas_.findLayer(meta.parentLayerId);
+            if (!parent || !parent->meta.isFolder) {
+                meta.parentLayerId = 0;
+            }
+        }
         if (meta.name.empty()) {
             std::string creatorNick = "画师" + std::to_string(uid);
             auto pit = peers_.find(uid);
             if (pit != peers_.end() && !pit->second.nickname.empty()) {
                 creatorNick = pit->second.nickname;
             }
-            meta.name = "图层 " + std::to_string(meta.layerId) + " (" + creatorNick + ")";
+            const char* prefix = meta.isFolder ? "文件夹 " : "图层 ";
+            meta.name = std::string(prefix) +
+                        std::to_string(nextAvailableDisplayNumberLocked(meta.isFolder)) +
+                        " (" + creatorNick + ")";
         }
         if (canvas_.createLayer(meta)) {
             Frame out;
@@ -939,7 +986,13 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
         if (!r.readU32(layerId)) break;
         const Layer* existing = canvas_.findLayer(layerId);
         if (!existing) break;
-        if (canvas_.layers().size() <= 1) break; // keep at least 1 layer
+        if (!existing->meta.isFolder) {
+            size_t rasterCount = 0;
+            for (const Layer& l : canvas_.layers()) {
+                if (!l.meta.isFolder) ++rasterCount;
+            }
+            if (rasterCount <= 1) break; // keep at least 1 raster layer
+        }
         if (existing->meta.ownerUserId == uid || uid == hostUserId_) {
             if (canvas_.deleteLayer(layerId)) {
                 Frame out;

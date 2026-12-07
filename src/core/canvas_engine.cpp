@@ -187,7 +187,12 @@ bool CanvasEngine::createLayer(const LayerMeta& meta) {
     if (findLayer(meta.layerId) != nullptr) return false;
     Layer layer;
     layer.meta = meta;
-    layer.rgba.assign(static_cast<size_t>(width_) * height_ * 4, 0);
+    if (layer.meta.parentLayerId == layer.meta.layerId) {
+        layer.meta.parentLayerId = 0;
+    }
+    if (!layer.meta.isFolder) {
+        layer.rgba.assign(static_cast<size_t>(width_) * height_ * 4, 0);
+    }
     layers_.push_back(std::move(layer));
     return true;
 }
@@ -205,6 +210,22 @@ bool CanvasEngine::updateLayer(const LayerMeta& meta) {
     layer->meta.allowOthersEdit = meta.allowOthersEdit;
     layer->meta.clippingMask    = meta.clippingMask;
     layer->meta.maskVisible     = meta.maskVisible;
+    // Update parentLayerId safely (reject self-parenting or cycles!)
+    uint32_t newParent = meta.parentLayerId;
+    if (newParent != 0) {
+        const Layer* p = findLayer(newParent);
+        if (!p || !p->meta.isFolder || newParent == layer->meta.layerId) {
+            newParent = 0;
+        } else {
+            uint32_t walk = newParent;
+            for (int depth = 0; depth < 32 && walk != 0; ++depth) {
+                if (walk == layer->meta.layerId) { newParent = 0; break; }
+                const Layer* anc = findLayer(walk);
+                walk = anc ? anc->meta.parentLayerId : 0;
+            }
+        }
+    }
+    layer->meta.parentLayerId = newParent;
     if (!meta.name.empty()) {
         layer->meta.name = meta.name;
     }
@@ -215,7 +236,14 @@ bool CanvasEngine::deleteLayer(uint32_t layerId) {
     auto it = std::find_if(layers_.begin(), layers_.end(),
                            [layerId](const Layer& l) { return l.meta.layerId == layerId; });
     if (it == layers_.end()) return false;
+    const uint32_t deletedParent = it->meta.parentLayerId;
     layers_.erase(it);
+    // Re-parent any remaining children of a deleted folder cleanly to its parent (or root)
+    for (auto& l : layers_) {
+        if (l.meta.parentLayerId == layerId) {
+            l.meta.parentLayerId = deletedParent;
+        }
+    }
     return true;
 }
 
@@ -266,7 +294,7 @@ const Layer* CanvasEngine::findLayer(uint32_t layerId) const {
 
 bool CanvasEngine::canEditLayer(uint32_t layerId, uint8_t userId) const {
     const Layer* layer = findLayer(layerId);
-    if (!layer) return false;
+    if (!layer || layer->meta.isFolder) return false;
     if (layer->meta.locked) return false;
     if (userId == 0) return true; // server authoritative
     return layer->meta.ownerUserId == userId || layer->meta.allowOthersEdit;
@@ -277,7 +305,7 @@ bool CanvasEngine::applyStrokeDabs(const StrokeDabsCmd& cmd, uint8_t actorUserId
                                    uint16_t* outW, uint16_t* outH) {
     if (!canEditLayer(cmd.layerId, actorUserId)) return false;
     Layer* layer = findLayer(cmd.layerId);
-    if (!layer || cmd.dabs.empty()) return false;
+    if (!layer || layer->meta.isFolder || layer->rgba.empty() || cmd.dabs.empty()) return false;
 
     const uint8_t sr = static_cast<uint8_t>((cmd.colorRGBA >> 24) & 0xFF);
     const uint8_t sg = static_cast<uint8_t>((cmd.colorRGBA >> 16) & 0xFF);
@@ -351,7 +379,7 @@ bool CanvasEngine::applyStrokeDabs(const StrokeDabsCmd& cmd, uint8_t actorUserId
 bool CanvasEngine::applyTilePatch(const TilePatchCmd& cmd, uint8_t actorUserId, bool bypassPermission) {
     if (!bypassPermission && !canEditLayer(cmd.layerId, actorUserId)) return false;
     Layer* layer = findLayer(cmd.layerId);
-    if (!layer) return false;
+    if (!layer || layer->meta.isFolder || layer->rgba.empty()) return false;
     if (cmd.w == 0 || cmd.h == 0) return false;
     if (static_cast<uint32_t>(cmd.x) + cmd.w > width_ ||
         static_cast<uint32_t>(cmd.y) + cmd.h > height_) {
@@ -375,7 +403,7 @@ bool CanvasEngine::applyTilePatch(const TilePatchCmd& cmd, uint8_t actorUserId, 
 std::vector<TilePatchCmd> CanvasEngine::computeDirtyTiles(uint32_t layerId, const uint8_t* externalRGBA) const {
     std::vector<TilePatchCmd> patches;
     const Layer* layer = findLayer(layerId);
-    if (!layer || !externalRGBA) return patches;
+    if (!layer || layer->meta.isFolder || layer->rgba.empty() || !externalRGBA) return patches;
 
     for (uint16_t ty = 0; ty < height_; ty += kTileSize) {
         const uint16_t th = static_cast<uint16_t>(std::min<int>(kTileSize, height_ - ty));
@@ -425,7 +453,7 @@ std::vector<TilePatchCmd> CanvasEngine::computeDirtyTiles(uint32_t layerId, cons
 bool CanvasEngine::extractRegionRle(uint32_t layerId, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                                     std::vector<uint8_t>& outRle) const {
     const Layer* layer = findLayer(layerId);
-    if (!layer || w == 0 || h == 0) return false;
+    if (!layer || layer->meta.isFolder || layer->rgba.empty() || w == 0 || h == 0) return false;
     if (static_cast<uint32_t>(x) + w > width_ || static_cast<uint32_t>(y) + h > height_) return false;
     std::vector<uint8_t> buf(static_cast<size_t>(w) * h * 4);
     for (uint16_t r = 0; r < h; ++r) {
@@ -438,7 +466,7 @@ bool CanvasEngine::extractRegionRle(uint32_t layerId, uint16_t x, uint16_t y, ui
 
 bool CanvasEngine::setLayerPixelsRle(uint32_t layerId, const std::vector<uint8_t>& rle) {
     Layer* layer = findLayer(layerId);
-    if (!layer) return false;
+    if (!layer || layer->meta.isFolder || layer->rgba.empty()) return false;
     const size_t expected = static_cast<size_t>(width_) * height_;
     return rleDecodeRGBA(rle.data(), rle.size(), layer->rgba.data(), expected);
 }
@@ -503,22 +531,35 @@ void CanvasEngine::compositeToRGBA(std::vector<uint8_t>& outRGBA, bool whiteBack
 
     const Layer* clipBaseLayer = nullptr;
     for (const Layer& layer : layers_) {
+        if (layer.meta.isFolder || layer.rgba.empty()) continue;
+        // Respect ancestor folder visibility & opacity
+        bool effVisible = layer.meta.visible;
+        uint32_t effOpacity = layer.meta.opacity;
+        uint32_t ancId = layer.meta.parentLayerId;
+        for (int depth = 0; depth < 32 && ancId != 0 && effVisible && effOpacity > 0; ++depth) {
+            const Layer* anc = findLayer(ancId);
+            if (!anc) break;
+            if (!anc->meta.visible) { effVisible = false; break; }
+            effOpacity = (effOpacity * anc->meta.opacity + 127u) / 255u;
+            ancId = anc->meta.parentLayerId;
+        }
         if (!layer.meta.clippingMask) {
             clipBaseLayer = &layer;
         }
-        if (!layer.meta.visible || layer.meta.opacity == 0) continue;
+        if (!effVisible || effOpacity == 0) continue;
 
         const bool useClip = (layer.meta.clippingMask && clipBaseLayer != nullptr);
         if (useClip && (!clipBaseLayer->meta.visible || clipBaseLayer->meta.opacity == 0)) {
             continue; // Clipped to a hidden base layer -> completely invisible!
         }
 
+        const uint8_t layerOp = static_cast<uint8_t>(std::min<uint32_t>(255u, effOpacity));
         const uint8_t* src = layer.rgba.data();
         const uint8_t* base = useClip ? clipBaseLayer->rgba.data() : nullptr;
         uint8_t* dst = outRGBA.data();
         if (!useClip) {
             for (size_t i = 0; i < pixelCount; ++i) {
-                compositeLayerPixel(dst + i * 4, src + i * 4, layer.meta.opacity, layer.meta.blendMode);
+                compositeLayerPixel(dst + i * 4, src + i * 4, layerOp, layer.meta.blendMode);
             }
         } else {
             const uint32_t baseOp = clipBaseLayer->meta.opacity;
@@ -529,7 +570,7 @@ void CanvasEngine::compositeToRGBA(std::vector<uint8_t>& outRGBA, bool whiteBack
                     src[i * 4 + 0], src[i * 4 + 1], src[i * 4 + 2],
                     static_cast<uint8_t>((static_cast<uint32_t>(src[i * 4 + 3]) * baseA + 127u) / 255u)
                 };
-                compositeLayerPixel(dst + i * 4, clippedPx, layer.meta.opacity, layer.meta.blendMode);
+                compositeLayerPixel(dst + i * 4, clippedPx, layerOp, layer.meta.blendMode);
             }
         }
     }
@@ -566,6 +607,8 @@ uint64_t CanvasEngine::computeStateHash() const {
         mix(&l.meta.visible, sizeof(l.meta.visible));
         mix(&l.meta.locked, sizeof(l.meta.locked));
         mix(&l.meta.allowOthersEdit, sizeof(l.meta.allowOthersEdit));
+        mix(&l.meta.isFolder, sizeof(l.meta.isFolder));
+        mix(&l.meta.parentLayerId, sizeof(l.meta.parentLayerId));
         mix(l.rgba.data(), l.rgba.size());
     }
     return h;

@@ -191,6 +191,8 @@ bool RoomClient::connectInternal(const std::string& host, uint16_t port,
         roomId_.clear();
         pendingRemoteDirtyRects_.clear();
         recentRemoteEdits_.clear();
+        lastReorderSeq_ = 0;
+        lastReorderSenderUid_ = 0;
     }
     {
         std::lock_guard<std::mutex> lk(sendQueueMutex_);
@@ -616,6 +618,12 @@ std::vector<PeerInfo> RoomClient::getPeerList() const {
     return out;
 }
 
+void RoomClient::getLastReorderInfo(uint64_t& outSeq, uint8_t& outSenderUid) const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    outSeq       = lastReorderSeq_;
+    outSenderUid = lastReorderSenderUid_;
+}
+
 uint64_t RoomClient::canvasStateHash() const {
     std::lock_guard<std::mutex> lock(stateMutex_);
     return canvas_.computeStateHash();
@@ -920,10 +928,15 @@ void RoomClient::handleFrame(const Frame& frame) {
         }
         case MsgType::LayerReorder: {
             std::vector<uint32_t> order;
-            if (decodeLayerReorder(frame.payload, order) && canvas_.reorderLayers(order)) {
-                dirtyLayers = true;
-                dirtyCanvas = true;
-                if (frame.header.userId != myUid) remoteDirtyCanvas = true;
+            if (decodeLayerReorder(frame.payload, order)) {
+                const bool changed = canvas_.reorderLayers(order);
+                ++lastReorderSeq_;
+                lastReorderSenderUid_ = frame.header.userId;
+                if (changed) {
+                    dirtyLayers = true;
+                    dirtyCanvas = true;
+                    if (frame.header.userId != myUid) remoteDirtyCanvas = true;
+                }
             }
             break;
         }

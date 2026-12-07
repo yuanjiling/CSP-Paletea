@@ -3,6 +3,7 @@
 #include "csp_paletea/csp_hook_engine.h"
 #include "csp_paletea/csp_native_bridge.h"
 #include "csp_paletea/file_sync_bridge.h"
+#include "csp_paletea/layer_order_sync.h"
 #include "csp_paletea/multi_room_server.h"
 #include "csp_paletea/net_utils.h"
 #include "csp_paletea/room_client.h"
@@ -2089,6 +2090,322 @@ int main() {
         c2.disconnect();
         c4.disconnect();
         wrapSrv.stop();
+    }
+
+    // 37. LayerOrderSyncState deterministic anti-snap-back state machine
+    {
+        // 37a. RTT self-revert guard: local drag in flight MUST NOT snap back to stale room order
+        LayerOrderSyncState hostSync;
+        const std::vector<uint32_t> initOrd{1, 2, 3};
+        const std::vector<uint32_t> draggedOrd{1, 3, 2};
+        const std::vector<uint32_t> doubleDrag{3, 1, 2};
+
+        // Initial baseline establishment
+        EXPECT(hostSync.shouldApplyRoomOrder(initOrd, 0, 0, 1, 1000, false),
+               "First sync initializes room order");
+        hostSync.finishRemoteApply(initOrd);
+        EXPECT(!hostSync.detectLocalReorder(initOrd, initOrd, 1100, false),
+               "Unchanged CSP order does not trigger local reorder");
+
+        // Host drags [1,2,3] -> [1,3,2] locally
+        EXPECT(hostSync.detectLocalReorder(draggedOrd, initOrd, 1200, false),
+               "Genuine local drag detected");
+        // Before server echo arrives (stale room order [1,2,3], seq=0), sync tick fires!
+        EXPECT(!hostSync.shouldApplyRoomOrder(initOrd, 0, 0, 1, 1250, false),
+               "RTT guard blocks snap-back to stale room order while local drag is in flight!");
+        // Rapid second drag [1,3,2] -> [3,1,2] before first echo arrives
+        EXPECT(hostSync.detectLocalReorder(doubleDrag, initOrd, 1300, false),
+               "Rapid second drag detected");
+        // First echo [1,3,2] (sender == myUid=1) arrives: still must NOT snap back to [1,3,2]!
+        EXPECT(!hostSync.shouldApplyRoomOrder(draggedOrd, 1, 1, 1, 1350, false),
+               "First own echo does not overwrite pending second drag");
+        // Second echo [3,1,2] (sender == myUid=1) arrives: clears pending cleanly with zero moves!
+        EXPECT(!hostSync.shouldApplyRoomOrder(doubleDrag, 2, 1, 1, 1400, false),
+               "Matching own echo clears pending state with zero redundant CSP moves");
+        EXPECT(hostSync.pendingLocalReorder.empty(),
+               "pendingLocalReorder cleared after matching server echo");
+
+        // 37b. Peer echo-back suppression: if a peer fails to move layers (folder boundary / no selectNativeLayer),
+        //      it MUST NOT bounce its unchanged stale order back to overwrite the room!
+        LayerOrderSyncState peerSync;
+        EXPECT(peerSync.shouldApplyRoomOrder(initOrd, 0, 0, 2, 1000, false),
+               "Peer initializes baseline");
+        peerSync.finishRemoteApply(initOrd);
+        // Host (uid=1) sends reorder [1,3,2] (seq=1) -> peer defers while mouse held down
+        EXPECT(!peerSync.shouldApplyRoomOrder(draggedOrd, 1, 1, 2, 1500, true),
+               "Remote reorder defers while user is holding mouse/pen");
+        // Mouse released -> peer attempts move, but suppose folder/unsupported select leaves CSP at [1,2,3]
+        EXPECT(peerSync.shouldApplyRoomOrder(draggedOrd, 1, 1, 2, 1600, false),
+               "Remote reorder proceeds once mouse released");
+        EXPECT(!peerSync.detectLocalReorder(initOrd, draggedOrd, 1610, false),
+               "Poll skips local reorder detection while remote apply is in flight");
+        peerSync.finishRemoteApply(initOrd); // Blocked -> CSP still [1,2,3]
+        // 900ms later, peer polls CSP: order is STILL [1,2,3], which differs from room [1,3,2],
+        // but did NOT change locally -> MUST NOT send stale [1,2,3] back!
+        EXPECT(!peerSync.detectLocalReorder(initOrd, draggedOrd, 2500, false),
+               "Blocked peer NEVER bounces unchanged stale order back to revert host!");
+        // If peer later genuinely drags a layer locally ([1,2,3] -> [2,1,3]), THAT IS detected!
+        const std::vector<uint32_t> peerDrag{2, 1, 3};
+        EXPECT(peerSync.detectLocalReorder(peerDrag, draggedOrd, 2800, false),
+               "Peer's own subsequent genuine drag is still detected immediately");
+
+        // 37c. New layer created locally in the middle of the stack preserves creator's position
+        LayerOrderSyncState midSync;
+        EXPECT(midSync.shouldApplyRoomOrder({1, 2}, 0, 0, 1, 1000, false), "Mid-stack baseline");
+        midSync.finishRemoteApply({1, 2});
+        // Creator inserts layer 3 between 1 and 2 -> CSP has [1,3,2], server appended to [1,2,3]
+        EXPECT(midSync.recordLocalNewLayerPosition({1, 3, 2}, {1, 2, 3}, 1500),
+               "Mid-stack local new layer requests reorder to preserve creator position");
+        EXPECT(!midSync.shouldApplyRoomOrder({1, 2, 3}, 0, 0, 1, 1550, false),
+               "Creator's mid-stack new layer is not yanked to top before reorder echo");
+    }
+
+    // 38. Bidirectional live RoomServer LayerReorder & sender attribution (both Host & Joiner)
+    {
+        RoomServer rSrv;
+        RoomConfig rcfg;
+        rcfg.roomName = "ReorderBidirectional";
+        rcfg.port = 0;
+        rcfg.canvasWidth = 128;
+        rcfg.canvasHeight = 128;
+        std::string rerr;
+        EXPECT(rSrv.start(rcfg, &rerr), "Reorder test server starts");
+
+        RoomClient hostCli, peerCli;
+        EXPECT(hostCli.connectToRoom("127.0.0.1", rSrv.boundPort(), "HostR", "", &rerr), "Host connects");
+        EXPECT(peerCli.connectToRoom("127.0.0.1", rSrv.boundPort(), "PeerR", "", &rerr), "Peer connects");
+
+        // Wait for both auto-created personal layers, then add one more so we have 3 layers total
+        EXPECT(waitUntil([&]() {
+            return hostCli.getLayerList().size() == 2 && peerCli.getLayerList().size() == 2;
+        }), "Both peers have 2 auto-created personal layers");
+        EXPECT(hostCli.sendCreateLayer("LayerC", true), "Create LayerC");
+        EXPECT(waitUntil([&]() {
+            return hostCli.getLayerList().size() == 3 && peerCli.getLayerList().size() == 3;
+        }), "Both peers have 3 layers");
+
+        auto getIds = [](const RoomClient& c) {
+            std::vector<uint32_t> ids;
+            for (const auto& m : c.getLayerList()) ids.push_back(m.layerId);
+            return ids;
+        };
+        const std::vector<uint32_t> origIds = getIds(hostCli);
+        EXPECT(origIds == getIds(peerCli) && origIds.size() == 3, "Initial 3-layer order identical");
+
+        // Host reorders [L0, L1, L2] -> [L2, L0, L1]
+        const std::vector<uint32_t> hostOrder{origIds[2], origIds[0], origIds[1]};
+        EXPECT(hostCli.sendReorderLayers(hostOrder), "Host sends LayerReorder");
+        EXPECT(waitUntil([&]() {
+            return getIds(hostCli) == hostOrder && getIds(peerCli) == hostOrder;
+        }), "Both Host and Peer converge to Host's new layer order");
+
+        uint64_t hSeq = 0, pSeq = 0;
+        uint8_t  hSender = 0, pSender = 0;
+        hostCli.getLastReorderInfo(hSeq, hSender);
+        peerCli.getLastReorderInfo(pSeq, pSender);
+        EXPECT(hSeq >= 1 && hSender == hostCli.localUserId(), "Host sees own reorder echo with sender == hostUid");
+        EXPECT(pSeq >= 1 && pSender == hostCli.localUserId(), "Peer sees remote reorder with sender == hostUid");
+
+        // Now Joiner reorders [L2, L0, L1] -> [L1, L2, L0]
+        const uint64_t prevHSeq = hSeq;
+        const std::vector<uint32_t> peerOrder{origIds[1], origIds[2], origIds[0]};
+        EXPECT(peerCli.sendReorderLayers(peerOrder), "Joiner sends LayerReorder");
+        EXPECT(waitUntil([&]() {
+            return getIds(hostCli) == peerOrder && getIds(peerCli) == peerOrder;
+        }), "Both Host and Peer converge to Joiner's new layer order");
+
+        hostCli.getLastReorderInfo(hSeq, hSender);
+        peerCli.getLastReorderInfo(pSeq, pSender);
+        EXPECT(hSeq > prevHSeq && hSender == peerCli.localUserId(), "Host sees remote reorder with sender == peerUid");
+        EXPECT(pSender == peerCli.localUserId(), "Peer sees own reorder echo with sender == peerUid");
+
+        hostCli.disconnect();
+        peerCli.disconnect();
+        rSrv.stop();
+    }
+
+    // 39. Cross-peer Layer Folder ("图层组") sync, re-parenting, snapshot & visibility compositing
+    {
+        RoomServer fSrv;
+        RoomConfig fcfg;
+        fcfg.roomName = "FolderSyncTest";
+        fcfg.port = 0;
+        fcfg.canvasWidth = 64;
+        fcfg.canvasHeight = 64;
+        std::string ferr;
+        EXPECT(fSrv.start(fcfg, &ferr), "Folder sync server starts");
+
+        RoomClient hostF, peerF, lateF;
+        EXPECT(hostF.connectToRoom("127.0.0.1", fSrv.boundPort(), "HostF", "", &ferr), "HostF connects");
+        EXPECT(peerF.connectToRoom("127.0.0.1", fSrv.boundPort(), "PeerF", "", &ferr), "PeerF connects");
+        EXPECT(waitUntil([&]() {
+            return hostF.getLayerList().size() == 2 && peerF.getLayerList().size() == 2;
+        }), "Both peers have 2 initial raster layers");
+
+        // Host creates a Layer Folder (empty name -> server assigns "文件夹 1 (HostF)")
+        LayerMeta folderReq;
+        folderReq.isFolder = true;
+        folderReq.visible = true;
+        folderReq.opacity = 255;
+        folderReq.allowOthersEdit = true;
+        EXPECT(hostF.sendCreateLayerFull(folderReq), "HostF creates Layer Folder");
+
+        uint32_t folderId = 0;
+        EXPECT(waitUntil([&]() {
+            for (const auto& m : peerF.getLayerList()) {
+                if (m.isFolder) { folderId = m.layerId; return true; }
+            }
+            return false;
+        }), "PeerF received synced Layer Folder");
+
+        // Verify folder takes 0 pixel bytes in CanvasEngine and got default folder name
+        bool folderZeroBytes = false;
+        std::string folderName;
+        peerF.withCanvas([&](const CanvasEngine& eng) {
+            if (const Layer* fl = eng.findLayer(folderId)) {
+                folderZeroBytes = fl->meta.isFolder && fl->rgba.empty();
+                folderName = fl->meta.name;
+            }
+        });
+        EXPECT(folderZeroBytes, "Synced Layer Folder allocates 0 RGBA bytes");
+        EXPECT(folderName == "文件夹 1 (HostF)", "Synced Layer Folder received default name '文件夹 1 (HostF)'");
+
+        // Host creates a child raster layer inside that folder
+        LayerMeta childReq;
+        childReq.name = "组内线稿";
+        childReq.isFolder = false;
+        childReq.parentLayerId = folderId;
+        childReq.visible = true;
+        childReq.opacity = 255;
+        childReq.allowOthersEdit = true;
+        EXPECT(hostF.sendCreateLayerFull(childReq), "HostF creates raster layer inside folder");
+
+        uint32_t childId = 0;
+        EXPECT(waitUntil([&]() {
+            for (const auto& m : peerF.getLayerList()) {
+                if (!m.isFolder && m.name == "组内线稿" && m.parentLayerId == folderId) {
+                    childId = m.layerId;
+                    return true;
+                }
+            }
+            return false;
+        }), "PeerF received child layer attached to parent Layer Folder");
+
+        // Paint a solid red stroke inside the child layer
+        StrokeDabsCmd redDab;
+        redDab.layerId = childId;
+        redDab.colorRGBA = 0xFF0000FF;
+        redDab.hardness = 255;
+        redDab.opacity = 255;
+        redDab.strokeStart = true;
+        redDab.strokeEnd = true;
+        redDab.dabs.push_back(Dab{16.0f, 16.0f, 4.0f, 1.0f});
+        EXPECT(hostF.sendStrokeDabs(redDab), "HostF draws on child layer inside folder");
+        EXPECT(waitUntil([&]() {
+            std::vector<uint8_t> comp;
+            peerF.withCanvas([&](const CanvasEngine& eng) { eng.compositeToRGBA(comp, true); });
+            const size_t idx = (16u * 64u + 16u) * 4u;
+            return comp.size() > idx + 3 && comp[idx] > 200 && comp[idx + 1] < 40;
+        }), "Child layer inside visible folder composites red pixels");
+
+        // Hide the parent folder -> child layer disappears in composite while keeping its own visible=true
+        LayerMeta hideFolder;
+        for (const auto& m : hostF.getLayerList()) {
+            if (m.layerId == folderId) { hideFolder = m; break; }
+        }
+        hideFolder.visible = false;
+        EXPECT(hostF.sendUpdateLayer(hideFolder), "HostF hides Layer Folder");
+        EXPECT(waitUntil([&]() {
+            std::vector<uint8_t> comp;
+            peerF.withCanvas([&](const CanvasEngine& eng) { eng.compositeToRGBA(comp, true); });
+            const size_t idx = (16u * 64u + 16u) * 4u;
+            return comp.size() > idx + 3 && comp[idx] == 255 && comp[idx + 1] == 255 && comp[idx + 2] == 255;
+        }), "Hiding parent folder hides its child layer in composite");
+
+        // Late-joiner receives folder + child parentLayerId + identical state hash
+        EXPECT(lateF.connectToRoom("127.0.0.1", fSrv.boundPort(), "LateF", "", &ferr), "LateF joins");
+        EXPECT(waitUntil([&]() {
+            bool sawFolder = false, sawChild = false;
+            for (const auto& m : lateF.getLayerList()) {
+                if (m.layerId == folderId && m.isFolder && !m.visible) sawFolder = true;
+                if (m.layerId == childId && m.parentLayerId == folderId) sawChild = true;
+            }
+            return sawFolder && sawChild && lateF.canvasStateHash() == hostF.canvasStateHash();
+        }), "Late-joiner snapshot preserves Layer Folder, child parentLayerId & exact state hash");
+
+        // Deleting the folder re-parents remaining children cleanly to root (parentLayerId == 0)
+        EXPECT(hostF.sendDeleteLayer(folderId), "HostF deletes Layer Folder");
+        EXPECT(waitUntil([&]() {
+            bool folderGone = true, childAtRoot = false;
+            for (const auto& m : peerF.getLayerList()) {
+                if (m.layerId == folderId) folderGone = false;
+                if (m.layerId == childId && m.parentLayerId == 0) childAtRoot = true;
+            }
+            return folderGone && childAtRoot;
+        }), "Deleting Layer Folder cleanly re-parents remaining child to root");
+
+        lateF.disconnect();
+        hostF.disconnect();
+        peerF.disconnect();
+        fSrv.stop();
+    }
+
+    // 40. Default layer & folder display number reuse after deletions (internal IDs remain monotonic)
+    {
+        RoomServer nSrv;
+        RoomConfig ncfg;
+        ncfg.roomName = "NumberReuseTest";
+        ncfg.port = 0;
+        ncfg.canvasWidth = 64;
+        ncfg.canvasHeight = 64;
+        std::string nerr;
+        EXPECT(nSrv.start(ncfg, &nerr), "Number reuse test server starts");
+
+        RoomClient cHost;
+        EXPECT(cHost.connectToRoom("127.0.0.1", nSrv.boundPort(), "Alice", "", &nerr), "Alice connects");
+        EXPECT(waitUntil([&]() { return cHost.getLayerList().size() == 1; }), "Initial layer 1 created");
+        EXPECT(cHost.getLayerList()[0].name == "图层 1 (Alice)", "First layer named '图层 1 (Alice)'");
+
+        // Create layers 2 and 3 with empty default names
+        EXPECT(cHost.sendCreateLayer("", true), "Create default layer 2");
+        EXPECT(cHost.sendCreateLayer("", true), "Create default layer 3");
+        EXPECT(waitUntil([&]() { return cHost.getLayerList().size() == 3; }), "3 layers exist");
+        auto list3 = cHost.getLayerList();
+        EXPECT(list3[1].name == "图层 2 (Alice)" && list3[2].name == "图层 3 (Alice)",
+               "Sequential default layers named 图层 2 / 图层 3");
+
+        // Delete layer 2 -> next created default layer MUST reuse display number 2 (not 4!)
+        const uint32_t oldId2 = list3[1].layerId;
+        EXPECT(cHost.sendDeleteLayer(oldId2), "Delete 图层 2");
+        EXPECT(waitUntil([&]() { return cHost.getLayerList().size() == 2; }), "2 layers remain after delete");
+
+        EXPECT(cHost.sendCreateLayer("", true), "Create replacement default layer");
+        EXPECT(waitUntil([&]() { return cHost.getLayerList().size() == 3; }), "3 layers exist again");
+        auto listAfter = cHost.getLayerList();
+        EXPECT(listAfter.back().name == "图层 2 (Alice)" && listAfter.back().layerId > oldId2,
+               "New default layer reused display number 2 while keeping monotonic internal layerId");
+
+        // Same smallest-unused number reuse for Layer Folders
+        LayerMeta f1, f2;
+        f1.isFolder = true;
+        f2.isFolder = true;
+        EXPECT(cHost.sendCreateLayerFull(f1), "Create folder 1");
+        EXPECT(cHost.sendCreateLayerFull(f2), "Create folder 2");
+        EXPECT(waitUntil([&]() { return cHost.getLayerList().size() == 5; }), "2 folders created");
+        uint32_t fid1 = 0;
+        for (const auto& m : cHost.getLayerList()) {
+            if (m.isFolder && m.name == "文件夹 1 (Alice)") fid1 = m.layerId;
+        }
+        EXPECT(fid1 != 0, "First folder named '文件夹 1 (Alice)'");
+        EXPECT(cHost.sendDeleteLayer(fid1), "Delete folder 1");
+        EXPECT(waitUntil([&]() { return cHost.getLayerList().size() == 4; }), "Folder 1 deleted");
+        EXPECT(cHost.sendCreateLayerFull(f1), "Create replacement folder");
+        EXPECT(waitUntil([&]() { return cHost.getLayerList().size() == 5; }), "Replacement folder created");
+        EXPECT(cHost.getLayerList().back().name == "文件夹 1 (Alice)",
+               "Replacement folder reused display number 1 cleanly");
+
+        cHost.disconnect();
+        nSrv.stop();
     }
 
     std::cout << "=== ALL TESTS PASSED! ===\n";

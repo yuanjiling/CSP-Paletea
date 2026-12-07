@@ -334,11 +334,15 @@ std::vector<uint8_t> encodeLayerMeta(const LayerMeta& meta) {
                     (meta.locked ? 2 : 0) |
                     (meta.allowOthersEdit ? 4 : 0) |
                     (meta.clippingMask ? 8 : 0) |
-                    (meta.maskVisible ? 16 : 0);
+                    (meta.maskVisible ? 16 : 0) |
+                    (meta.isFolder ? 32 : 0);
     w.writeU8(flags);
     w.writeString(meta.name);
-    if (!meta.treePath.empty()) {
+    if (!meta.treePath.empty() || meta.parentLayerId != 0) {
         w.writeString(meta.treePath);
+        if (meta.parentLayerId != 0) {
+            w.writeU32(meta.parentLayerId);
+        }
     }
     return w.take();
 }
@@ -358,9 +362,14 @@ bool decodeLayerMeta(const std::vector<uint8_t>& payload, LayerMeta& meta) {
     meta.allowOthersEdit = (flags & 4) != 0;
     meta.clippingMask    = (flags & 8) != 0;
     meta.maskVisible     = (flags & 16) != 0;
+    meta.isFolder        = (flags & 32) != 0;
     meta.treePath.clear();
+    meta.parentLayerId   = 0;
     if (r.remaining() >= 2) {
         r.readString(meta.treePath);
+    }
+    if (r.remaining() >= 4) {
+        r.readU32(meta.parentLayerId);
     }
     return true;
 }

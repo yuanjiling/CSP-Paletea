@@ -36,6 +36,7 @@ struct CspThemeColors {
 struct NativeCspLayerInfo {
     uintptr_t    ptr              = 0;
     uintptr_t    ptrRef           = 0;
+    uintptr_t    parentPtr        = 0;     // 0 = root level; non-zero = enclosing Layer Folder ptr
     std::string  nameUtf8;
     std::string  treePath; // Deterministic tree path e.g. "0:Folder/1:LineArt"
     int          depth            = 0;
@@ -43,6 +44,7 @@ struct NativeCspLayerInfo {
     bool         effectiveVisible = true;  // Own visibility AND all ancestor Layer Folders visible!
     bool         locked           = false;
     bool         isGroup          = false;
+    bool         isGroupOpen      = true;  // Layer Folder expanded state (+0x1BC bit 4 == 0)
     bool         selected         = false;
     uint16_t     opacity          = 256;   // 0..256 in CSP (256 = 100%)
     uint8_t      effectiveOpacity = 255;   // Own opacity * ancestor Layer Folders' opacity (0..255)
@@ -89,13 +91,17 @@ public:
     std::vector<NativeCspLayerInfo> listRootLayers() const;
     std::vector<NativeCspLayerInfo> listAllLayersRecursive() const;
 
-    // Calls CSP's native CreateLayer / DeleteLayer / MoveUp / MoveDown directly on the active project
+    // Calls CSP's native CreateLayer / CreateFolder / DeleteLayer / MoveUp / MoveDown directly on the active project
     bool createNativeLayer() const;
+    bool canCreateNativeFolder() const;
+    bool createNativeFolder() const;
+    bool setNativeFolderOpen(uintptr_t folderPtr, bool open) const;
     bool deleteNativeLayer() const;
     bool moveNativeLayerUp() const;
     bool moveNativeLayerDown() const;
 
     // Selects a native CSP layer in CSP's Layer Palette
+    bool canSelectNativeLayer() const;
     bool selectNativeLayer(const NativeCspLayerInfo& layer, bool select = true) const;
 
     // Parses MMmmmoko's `CSPAddrTable.json` (`"CspAddressRVA": { "Name": 12345 }`)
@@ -111,7 +117,10 @@ public:
                              std::function<bool()> createLayerViaCommand,
                              std::function<bool()> deleteLayerViaCommand = nullptr,
                              std::function<bool()> moveUpViaCommand = nullptr,
-                             std::function<bool()> moveDownViaCommand = nullptr);
+                             std::function<bool()> moveDownViaCommand = nullptr,
+                             std::function<bool()> selectUpViaCommand = nullptr,
+                             std::function<bool()> selectDownViaCommand = nullptr,
+                             std::function<bool()> createFolderViaCommand = nullptr);
 
 private:
     CspNativeBridge() = default;
@@ -135,9 +144,12 @@ private:
     uintptr_t addrRelMenuParam2Func_  = 0; // LayerObject_ReleaseMenuFuncParam2_Func
 
     std::function<bool()> createLayerCommandFallback_;
+    std::function<bool()> createFolderCommandFallback_;
     std::function<bool()> deleteLayerCommandFallback_;
     std::function<bool()> moveUpCommandFallback_;
     std::function<bool()> moveDownCommandFallback_;
+    std::function<bool()> selectUpCommandFallback_;
+    std::function<bool()> selectDownCommandFallback_;
 };
 
 } // namespace cspdp

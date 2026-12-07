@@ -105,6 +105,7 @@ public:
     std::vector<LayerDirtyRect> consumeRemoteDirtyRects();
     std::vector<LayerMeta> getLayerList() const;
     std::vector<PeerInfo>  getPeerList() const;
+    void getLastReorderInfo(uint64_t& outSeq, uint8_t& outSenderUid) const;
     uint64_t canvasStateHash() const;
     uint16_t canvasWidth() const;
     uint16_t canvasHeight() const;
@@ -158,6 +159,8 @@ private:
     std::unordered_map<uint8_t, PeerInfo> peers_;
     std::unordered_map<uint32_t, std::vector<LayerDirtyRect>> pendingRemoteDirtyRects_;
     std::unordered_map<uint32_t, std::vector<RecentRemoteEdit>> recentRemoteEdits_;
+    uint64_t               lastReorderSeq_       = 0;
+    uint8_t                lastReorderSenderUid_ = 0;
 
     // Incoming .clip base project file reassembly state
     std::string          rxProjectFileName_;

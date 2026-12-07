@@ -51,6 +51,7 @@ bool FileSyncBridge::exportCanvasAtomic(const CanvasEngine& engine) const {
     }
 
     for (const Layer& layer : engine.layers()) {
+        if (layer.meta.isFolder || layer.rgba.empty()) continue;
         std::vector<uint8_t> layerPng;
         if (CanvasEngine::writePngBytes(engine.width(), engine.height(), layer.rgba.data(), layerPng)) {
             std::string fname = "layer_" + std::to_string(layer.meta.layerId) + ".png";

@@ -355,12 +355,16 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
             reinterpret_cast<void*>(addr("CustomAdjustment_SubmitUndo")));
     }
 
-    // Dynamically locate CSP's built-in command tokens ("layerrasternew", "layerdelete", "layerorderup/down")
-    // so native layer create/delete/reorder work across ANY CSP 2.x/3.x/4.x/5.x version!
-    const void* rasterNewToken   = nullptr;
-    const void* layerDeleteToken = nullptr;
-    const void* layerMoveUpToken = nullptr;
-    const void* layerMoveDnToken = nullptr;
+    // Dynamically locate CSP's built-in command tokens ("layerrasternew", "layerfoldernew", "layerdelete", "layerorderup/down", "layerselectup/down")
+    // so native layer & folder create/delete/reorder/select work across ANY CSP 2.x/3.x/4.x/5.x version!
+    const void* rasterNewToken     = nullptr;
+    const void* folderNewToken     = nullptr;
+    const void* layerDeleteToken   = nullptr;
+    const void* layerMoveUpToken   = nullptr;
+    const void* layerMoveDnToken   = nullptr;
+    const void* layerSelectUpToken = nullptr;
+    const void* layerSelectDnToken = nullptr;
+    std::vector<std::string> seenFolderCmdNames;
     {
         const auto* funcs = reinterpret_cast<const NativeCode::FunctionRange*>(scanBase + excDir.VirtualAddress);
         const NativeCode::Code code(scanBase, scanSize, textRva, textSize, funcs,
@@ -377,6 +381,13 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
             if (!rasterNewToken && (matchesStr(strRva, "layerrasternew") || matchesStr(strRva, "newrasterlayer"))) {
                 rasterNewToken = tokPtr;
                 writeLiveLog("Located dynamic layerrasternew command token (zero CSPAddrTable dependency)!");
+            } else if (!folderNewToken && (matchesStr(strRva, "layerfoldernew") ||
+                                           matchesStr(strRva, "newlayerfolder") ||
+                                           matchesStr(strRva, "layernewfolder") ||
+                                           matchesStr(strRva, "layerfoldercreate") ||
+                                           matchesStr(strRva, "layerfoldermake"))) {
+                folderNewToken = tokPtr;
+                writeLiveLog("Located dynamic layerfoldernew command token!");
             } else if (!layerDeleteToken && (matchesStr(strRva, "layerdelete") || matchesStr(strRva, "deletelayer"))) {
                 layerDeleteToken = tokPtr;
                 writeLiveLog("Located dynamic layerdelete command token!");
@@ -386,7 +397,39 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
             } else if (!layerMoveDnToken && (matchesStr(strRva, "layerorderdown") || matchesStr(strRva, "layermovedown"))) {
                 layerMoveDnToken = tokPtr;
                 writeLiveLog("Located dynamic layerorderdown command token!");
+            } else if (!layerSelectUpToken && (matchesStr(strRva, "layerselectupper") ||
+                                               matchesStr(strRva, "layerselectup") ||
+                                               matchesStr(strRva, "selectupperlayer") ||
+                                               matchesStr(strRva, "layerup"))) {
+                layerSelectUpToken = tokPtr;
+                writeLiveLog("Located dynamic layer-select-up command token!");
+            } else if (!layerSelectDnToken && (matchesStr(strRva, "layerselectlower") ||
+                                               matchesStr(strRva, "layerselectdown") ||
+                                               matchesStr(strRva, "selectlowerlayer") ||
+                                               matchesStr(strRva, "layerdown"))) {
+                layerSelectDnToken = tokPtr;
+                writeLiveLog("Located dynamic layer-select-down command token!");
             }
+            if (!folderNewToken && seenFolderCmdNames.size() < 12 && strRva < scanSize) {
+                const char* sPtr = reinterpret_cast<const char*>(scanBase + strRva);
+                size_t maxLen = std::min<size_t>(64, scanSize - strRva);
+                size_t slen = 0;
+                while (slen < maxLen && sPtr[slen] >= 0x20 && sPtr[slen] < 0x7F) ++slen;
+                if (slen >= 6 && slen < maxLen && sPtr[slen] == 0) {
+                    std::string cmdStr(sPtr, slen);
+                    if (cmdStr.find("folder") != std::string::npos || cmdStr.find("Folder") != std::string::npos) {
+                        seenFolderCmdNames.push_back(std::move(cmdStr));
+                    }
+                }
+            }
+        }
+        if (!folderNewToken && !seenFolderCmdNames.empty()) {
+            std::string joined;
+            for (size_t i = 0; i < seenFolderCmdNames.size(); ++i) {
+                if (i > 0) joined += ", ";
+                joined += seenFolderCmdNames[i];
+            }
+            writeLiveLog("Dynamic layerfoldernew not matched directly; folder-related tokens seen: " + joined);
         }
 
         // Also locate hook-free CSP Viewport Transform functions (GetViewFromDoc, GetViewRect, WindowPosToCanvasPos)
@@ -469,7 +512,10 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
         makeCmdFn(rasterNewToken),
         makeCmdFn(layerDeleteToken),
         makeCmdFn(layerMoveUpToken),
-        makeCmdFn(layerMoveDnToken));
+        makeCmdFn(layerMoveDnToken),
+        makeCmdFn(layerSelectUpToken),
+        makeCmdFn(layerSelectDnToken),
+        makeCmdFn(folderNewToken));
 
     // Also locate CSP's native LayerName field & string resize allocator (multi-version safe!)
     // Pass `entries` directly because LocateNativeMenu cross-checks CustomAdjustment_CommandToken!

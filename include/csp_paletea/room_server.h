@@ -69,6 +69,7 @@ private:
 
     void initRoomState(const RoomConfig& cfg);
     uint8_t allocateUserIdLocked();
+    uint32_t nextAvailableDisplayNumberLocked(bool isFolder) const;
     void acceptLoop();
     void clientLoop(std::shared_ptr<ClientConn> conn, std::shared_ptr<Frame> initialHello);
     void clientSendLoop(std::shared_ptr<ClientConn> conn);
