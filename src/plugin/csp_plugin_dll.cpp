@@ -41,22 +41,49 @@ LONG WINAPI CspPaleteaCrashLogger(EXCEPTION_POINTERS* ep) {
     if (ep && ep->ExceptionRecord) {
         wchar_t tmpDir[MAX_PATH] = {};
         if (GetTempPathW(MAX_PATH, tmpDir) > 0) {
+            auto formatAddr = [](void* p) -> std::string {
+                HMODULE mod = nullptr;
+                char modName[MAX_PATH] = "unknown";
+                uintptr_t rva = 0;
+                if (p && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                            reinterpret_cast<LPCSTR>(p), &mod) && mod) {
+                    GetModuleFileNameA(mod, modName, MAX_PATH);
+                    const char* slash = std::strrchr(modName, '\\');
+                    const char* baseName = slash ? (slash + 1) : modName;
+                    rva = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(mod);
+                    char buf[320] = {};
+                    std::snprintf(buf, sizeof(buf), "%s+0x%llx", baseName,
+                                  static_cast<unsigned long long>(rva));
+                    return buf;
+                }
+                char buf[64] = {};
+                std::snprintf(buf, sizeof(buf), "0x%llx",
+                              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p)));
+                return buf;
+            };
+
             void* addr = ep->ExceptionRecord->ExceptionAddress;
-            HMODULE mod = nullptr;
-            char modName[MAX_PATH] = "unknown";
-            uintptr_t rva = 0;
-            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                   reinterpret_cast<LPCSTR>(addr), &mod) && mod) {
-                GetModuleFileNameA(mod, modName, MAX_PATH);
-                rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
-            }
             std::ofstream ofs(std::filesystem::path(tmpDir) / "CSPPaletea.log", std::ios::app);
             if (ofs) {
                 ofs << "[CRASH] code=0x" << std::hex << ep->ExceptionRecord->ExceptionCode
                     << " addr=0x" << reinterpret_cast<uintptr_t>(addr)
-                    << " mod=" << modName << " +0x" << rva << std::dec
-                    << " tid=" << GetCurrentThreadId() << "\n";
+                    << " loc=" << formatAddr(addr);
+                if (ep->ExceptionRecord->NumberParameters >= 2) {
+                    ofs << " op=" << ep->ExceptionRecord->ExceptionInformation[0]
+                        << " fault=0x" << ep->ExceptionRecord->ExceptionInformation[1];
+                }
+                ofs << std::dec << " tid=" << GetCurrentThreadId() << "\n";
+
+                void* frames[16]{};
+                USHORT nFrames = CaptureStackBackTrace(0, 16, frames, nullptr);
+                if (nFrames > 0) {
+                    ofs << "[CRASH-STACK]";
+                    for (USHORT i = 0; i < nFrames; ++i) {
+                        ofs << " #" << i << "=" << formatAddr(frames[i]);
+                    }
+                    ofs << "\n";
+                }
                 ofs.flush();
             }
         }

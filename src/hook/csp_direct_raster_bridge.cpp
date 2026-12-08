@@ -372,6 +372,7 @@ void CspDirectRasterBridge::buildWrapper(TriglavOffscreenWrapper& wrap,
 bool CspDirectRasterBridge::resolveLayerOffscreen(uintptr_t layerObj, uint16_t canvasW, uint16_t canvasH,
                                                   uintptr_t& outOffPtr, uintptr_t& outOffCtrl) {
     if (!isReady() || layerObj <= 0x10000000ULL || canvasW == 0 || canvasH == 0) return false;
+    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, 0)) return false;
 
     int off = layerOffscreenOffset_.load(std::memory_order_relaxed);
     if (off >= 0) {
@@ -705,21 +706,27 @@ bool CspDirectRasterBridge::writeNativeLayerRectRGBA(uintptr_t layerObj, uintptr
 }
 
 bool CspDirectRasterBridge::notifyLayerChangedOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl) {
-    if (!cspPtrsReady_.load() || !layerObj || !layerCtrl) return false;
+    if (!cspPtrsReady_.load() || layerObj <= 0x10000000ULL || layerCtrl <= 0x10000000ULL) return false;
+    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
     void* ctrlObj = nullptr;
     void* ctrlRef = nullptr;
     if (!readControllerRoot(controllerRoot_, ctrlObj, ctrlRef)) return false;
 
-    SharedInfo ownerArg{static_cast<uint8_t*>(ctrlObj), ctrlRef};
-    SharedInfo layerArg{reinterpret_cast<uint8_t*>(layerObj), reinterpret_cast<void*>(layerCtrl)};
-    Retain(ownerArg);
-    Retain(layerArg);
-    notifyChange_(&ownerArg, &layerArg);
-    return true;
+    __try {
+        SharedInfo ownerArg{static_cast<uint8_t*>(ctrlObj), ctrlRef};
+        SharedInfo layerArg{reinterpret_cast<uint8_t*>(layerObj), reinterpret_cast<void*>(layerCtrl)};
+        Retain(ownerArg);
+        Retain(layerArg);
+        notifyChange_(&ownerArg, &layerArg);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 bool CspDirectRasterBridge::setNativeLayerVisibleOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl, bool visible) {
     if (!layerObj || !layerCtrl) return false;
+    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
     __try {
         auto* flags = reinterpret_cast<uint8_t*>(layerObj + 0x170);
         if (visible) *flags |= 0x01;
@@ -751,6 +758,7 @@ uint8_t CspDirectRasterBridge::getNativeLayerOpacity(uintptr_t layerObj) const {
 
 bool CspDirectRasterBridge::setNativeLayerOpacityOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl, uint8_t opacity) {
     if (!layerObj || !layerCtrl) return false;
+    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
     __try {
         uint16_t val16 = (opacity >= 255) ? 256u : static_cast<uint16_t>(opacity);
         auto* p = reinterpret_cast<uint16_t*>(layerObj + 0x1A0);
@@ -773,6 +781,7 @@ uint8_t CspDirectRasterBridge::getNativeLayerBlendMode(uintptr_t layerObj) const
 
 bool CspDirectRasterBridge::setNativeLayerBlendModeOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl, uint8_t blendMode) {
     if (!layerObj || !layerCtrl) return false;
+    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
     __try {
         *reinterpret_cast<uint32_t*>(layerObj + 0x1A4) = static_cast<uint32_t>(blendMode);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -792,6 +801,7 @@ bool CspDirectRasterBridge::getNativeLayerClippingMask(uintptr_t layerObj) const
 
 bool CspDirectRasterBridge::setNativeLayerClippingMaskOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl, bool enabled) {
     if (!layerObj || !layerCtrl) return false;
+    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
     __try {
         auto* flags = reinterpret_cast<uint8_t*>(layerObj + 0x178);
         if (enabled) *flags |= 0x01;
@@ -813,6 +823,7 @@ bool CspDirectRasterBridge::getNativeLayerLocked(uintptr_t layerObj) const {
 
 bool CspDirectRasterBridge::setNativeLayerLockedOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl, bool locked) {
     if (!layerObj || !layerCtrl) return false;
+    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
     __try {
         auto* flags = reinterpret_cast<uint8_t*>(layerObj + 0x174);
         if (locked) *flags |= 0x01;
@@ -834,6 +845,7 @@ bool CspDirectRasterBridge::getNativeLayerMaskVisible(uintptr_t layerObj) const 
 
 bool CspDirectRasterBridge::setNativeLayerMaskVisibleOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl, bool visible) {
     if (!layerObj || !layerCtrl) return false;
+    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
     __try {
         auto* flags = reinterpret_cast<uint8_t*>(layerObj + 0x170);
         if (visible) *flags |= 0x02;
@@ -880,6 +892,7 @@ bool safeReadMetaSlice(uintptr_t layerObj, uint32_t outWords[20]) {
 bool CspDirectRasterBridge::setNativeLayerNameOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl,
                                                            const std::wstring& newName) {
     if (newName.empty() || !menuResizeLabel_ || !layerNameOffset_ || !layerNameVtable_) return false;
+    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
     if (!safeWriteNativeLayerName(layerObj, layerNameOffset_, layerNameVtable_, menuResizeLabel_,
                                   newName.c_str(), static_cast<int>(newName.size()))) {
         return false;

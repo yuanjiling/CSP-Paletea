@@ -95,7 +95,10 @@ void TeaDrawWindow::tryAutoLocateClipForSelectedDoc(bool force) {
         }
     }
     if (!located && !curTitle.empty()) {
-        located = autoLocateClipFileByTitle(curTitle, foundPath, foundBytes);
+        std::vector<std::wstring> extraDirs;
+        std::wstring customDir = loadSavedProjectSaveDirW();
+        if (!customDir.empty()) extraDirs.push_back(customDir);
+        located = autoLocateClipFileByTitle(curTitle, foundPath, foundBytes, extraDirs);
     }
 
     if (located) {
@@ -161,6 +164,94 @@ void TeaDrawWindow::onAttachClipFile() {
         return;
     }
     onClearClipFile();
+}
+
+void TeaDrawWindow::refreshSaveDirButtonText() {
+    if (!btnSaveDir_) return;
+    SetWindowTextW(btnSaveDir_, formatProjectSaveDirLabelW().c_str());
+    InvalidateRect(btnSaveDir_, nullptr, FALSE);
+}
+
+void TeaDrawWindow::onChooseProjectSaveDir() {
+    HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool didComInit = (comHr == S_OK || comHr == S_FALSE);
+
+    std::wstring chosenDir;
+    IFileOpenDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&dlg));
+    if (SUCCEEDED(hr) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dlg->GetOptions(&opts))) {
+            dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        }
+        dlg->SetTitle(L"选择文件保存目录");
+
+        std::filesystem::path curDir = resolveEffectiveProjectSaveDir(true);
+        IShellItem* initFolder = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(curDir.wstring().c_str(), nullptr,
+                                                  IID_PPV_ARGS(&initFolder))) && initFolder) {
+            dlg->SetFolder(initFolder);
+            initFolder->Release();
+        }
+
+        if (SUCCEEDED(dlg->Show(hwnd_))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR pathPtr = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &pathPtr)) && pathPtr) {
+                    chosenDir = pathPtr;
+                    CoTaskMemFree(pathPtr);
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+    } else {
+        BROWSEINFOW bi{};
+        bi.hwndOwner = hwnd_;
+        bi.lpszTitle = L"选择文件保存目录";
+        bi.ulFlags   = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        if (PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi)) {
+            wchar_t pathBuf[MAX_PATH] = {};
+            if (SHGetPathFromIDListW(pidl, pathBuf) && pathBuf[0]) {
+                chosenDir = pathBuf;
+            }
+            CoTaskMemFree(pidl);
+        }
+    }
+
+    if (didComInit) {
+        CoUninitialize();
+    }
+
+    if (chosenDir.empty()) return;
+
+    std::error_code ec;
+    std::filesystem::path picked(chosenDir);
+    std::filesystem::create_directories(picked, ec);
+    std::filesystem::path defDir = getDefaultProjectSaveDirPath();
+
+    // Normalize comparison so picking the default directory displays cleanly as "默认: ..."
+    std::wstring pickedNorm = picked.lexically_normal().wstring();
+    std::wstring defNorm    = defDir.lexically_normal().wstring();
+    while (pickedNorm.size() > 3 && (pickedNorm.back() == L'\\' || pickedNorm.back() == L'/')) pickedNorm.pop_back();
+    while (defNorm.size() > 3 && (defNorm.back() == L'\\' || defNorm.back() == L'/')) defNorm.pop_back();
+
+    if (_wcsicmp(pickedNorm.c_str(), defNorm.c_str()) == 0) {
+        saveProjectSaveDirW(L"");
+        toastText_ = "已恢复默认保存目录";
+    } else {
+        saveProjectSaveDirW(pickedNorm);
+        toastText_ = "已更新文件保存目录";
+    }
+    refreshSaveDirButtonText();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void TeaDrawWindow::onOpenProjectSaveDir() {
+    std::filesystem::path dir = resolveEffectiveProjectSaveDir(true);
+    ShellExecuteW(nullptr, L"explore", dir.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 void TeaDrawWindow::onClearClipFile() {
@@ -330,13 +421,7 @@ void TeaDrawWindow::handleProjectFileReceived(ReceivedProjectPayload* payload) {
         return;
     }
 
-    wchar_t docsPath[MAX_PATH] = {};
-    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docsPath))) {
-        GetTempPathW(MAX_PATH, docsPath);
-    }
-    std::filesystem::path projDir = std::filesystem::path(docsPath) / L"CSPPaletea_Projects";
-    std::error_code ec;
-    std::filesystem::create_directories(projDir, ec);
+    std::filesystem::path projDir = resolveEffectiveProjectSaveDir(true);
 
     // Strip any path separators and ALWAYS generate a unique timestamped filename so we NEVER overwrite
     // a friend's previously saved .clip work from an earlier session!
@@ -381,13 +466,7 @@ bool TeaDrawWindow::autoOpenBlankCanvasInCsp(uint16_t cw, uint16_t ch) {
         return false;
     }
 
-    wchar_t docsPath[MAX_PATH] = {};
-    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docsPath))) {
-        GetTempPathW(MAX_PATH, docsPath);
-    }
-    std::filesystem::path projDir = std::filesystem::path(docsPath) / L"CSPPaletea_Projects";
-    std::error_code ec;
-    std::filesystem::create_directories(projDir, ec);
+    std::filesystem::path projDir = resolveEffectiveProjectSaveDir(true);
 
     wchar_t baseName[64];
     swprintf_s(baseName, L"Collab_%ux%u.png", static_cast<unsigned>(cw), static_cast<unsigned>(ch));
@@ -1307,7 +1386,7 @@ int TeaDrawWindow::promptRemoteHostLeaveChoice() {
     int dx = ownerRc.left + ((ownerRc.right - ownerRc.left) - dlgW) / 2;
     int dy = ownerRc.top  + ((ownerRc.bottom - ownerRc.top) - dlgH) / 2;
 
-    HWND dlg = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kDlgClass, L"离开服务器房间",
+    HWND dlg = CreateWindowExW(WS_EX_TOOLWINDOW, kDlgClass, L"离开服务器房间",
                                WS_POPUP | WS_CLIPCHILDREN, dx, dy, dlgW, dlgH, hwnd_, nullptr, hInst_, &st);
     if (!dlg) return 0;
 
@@ -1475,6 +1554,7 @@ void TeaDrawWindow::onDisconnect() {
     joinConnectedTick_     = 0;
     projectOpenStartTick_  = 0;
     directPollInFlight_.store(false, std::memory_order_relaxed);
+    hostImportInFlight_.store(false, std::memory_order_release);
     initialDirectPushDone_    = false;
     wasPenDownOnCanvas_       = false;
     wasLButtonDownForDefer_   = false;

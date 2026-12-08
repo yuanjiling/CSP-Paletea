@@ -102,6 +102,7 @@ public:
     bool getCurrentLayer(NativeCspLayerInfo& outLayer) const;
     std::vector<NativeCspLayerInfo> listRootLayers() const;
     std::vector<NativeCspLayerInfo> listAllLayersRecursive() const;
+    bool isNativeLayerAlive(uintptr_t layerPtr, uintptr_t layerCtrl = 0) const;
 
     // Calls CSP's native CreateLayer / CreateFolder / DeleteLayer / MoveUp / MoveDown directly on the active project
     bool createNativeLayer() const;

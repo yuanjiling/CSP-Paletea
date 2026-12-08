@@ -66,7 +66,10 @@ bool TeaDrawWindow::create(HINSTANCE hInst, const UILaunchOptions& opts) {
     }
 
     // 100% frameless CSP-native floating palette in compact mode (zero chunky Windows WS_CAPTION bar!)
-    DWORD exStyle = compactMode_ ? (WS_EX_TOPMOST | WS_EX_TOOLWINDOW) : 0;
+    // IMPORTANT: Do NOT set WS_EX_TOPMOST on a window owned by CSP's main HWND — Windows promotes the
+    // owner (CSP itself!) to TOPMOST, blocking reference apps like PureRef / browsers.
+    // Ownership by opts.ownerHwnd already keeps this palette floating above CSP naturally!
+    DWORD exStyle = compactMode_ ? WS_EX_TOOLWINDOW : 0;
     DWORD style   = compactMode_
         ? (WS_POPUP | WS_CLIPCHILDREN)
         : (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN);
@@ -93,6 +96,7 @@ bool TeaDrawWindow::create(HINSTANCE hInst, const UILaunchOptions& opts) {
         createOnRemoteServer_  = loadSavedCreateOnRemoteServer();
 
         SetWindowTextW(editNick_, savedNick.c_str());
+        refreshSaveDirButtonText();
         // Migrate legacy savedHost (which previously stripped :port into savedPort) to full single-box address
         std::wstring joinBoxText = savedHost;
         if (!savedHost.empty()) {
@@ -309,7 +313,7 @@ void TeaDrawWindow::resizeCompactWindowForState() {
         if (setupTab_ == 0) {
             winH = collabExistingMode_ ? S(300) : S(268);
         } else {
-            winH = S(276);
+            winH = S(324);
         }
     }
 
@@ -396,6 +400,8 @@ void TeaDrawWindow::createControls() {
     btnCollabMode_  = makeBtn(L"附带 .clip 底稿（大工程可选）", ID_BTN_COLLAB_MODE);
     btnAttachClip_  = makeBtn(L"选择 .clip 文件", ID_BTN_ATTACH_CLIP);
     btnClearClip_   = makeBtn(L"换文件", ID_BTN_CLEAR_CLIP);
+    btnSaveDir_     = makeBtn(formatProjectSaveDirLabelW().c_str(), ID_BTN_SAVE_DIR);
+    btnOpenSaveDir_ = makeBtn(L"打开", ID_BTN_OPEN_SAVE_DIR);
     btnPrimaryGo_   = makeBtn(L"创建房间", ID_BTN_PRIMARY_GO);
 
     // Connected & frameless titlebar controls
@@ -443,6 +449,8 @@ void TeaDrawWindow::updateControlVisibility() {
         ShowWindow(btnCollabMode_,    showCreate ? SW_SHOW : SW_HIDE);
         ShowWindow(btnAttachClip_,    showClip ? SW_SHOW : SW_HIDE);
         ShowWindow(btnClearClip_,     (showClip && hasClipFile) ? SW_SHOW : SW_HIDE);
+        ShowWindow(btnSaveDir_,       showJoin ? SW_SHOW : SW_HIDE);
+        ShowWindow(btnOpenSaveDir_,   showJoin ? SW_SHOW : SW_HIDE);
         ShowWindow(btnPrimaryGo_,     conn ? SW_HIDE : SW_SHOW);
         SetWindowTextW(btnCreateMode_, createOnRemoteServer_ ? L"服务器" : L"本机");
 
@@ -474,6 +482,8 @@ void TeaDrawWindow::updateControlVisibility() {
         ShowWindow(btnCollabMode_,    SW_HIDE);
         ShowWindow(btnAttachClip_,    SW_HIDE);
         ShowWindow(btnClearClip_,     SW_HIDE);
+        ShowWindow(btnSaveDir_,       SW_HIDE);
+        ShowWindow(btnOpenSaveDir_,   SW_HIDE);
         ShowWindow(btnCopyAddr_,      SW_HIDE);
         ShowWindow(btnToggleCursors_, SW_HIDE);
         ShowWindow(btnCollapseMini_,  SW_HIDE);
@@ -566,7 +576,10 @@ void TeaDrawWindow::layoutControls(int w, int h) {
             MoveWindow(editNick_,     inX, S(88), inW, S(24), TRUE);
             MoveWindow(editHost_,     inX, S(136), inW, S(24), TRUE);
             MoveWindow(editPassword_, inX, S(184), inW, S(24), TRUE);
-            MoveWindow(btnPrimaryGo_, inX, S(218), inW, S(32), TRUE);
+            int openW = S(44);
+            MoveWindow(btnSaveDir_,     inX, S(232), inW - openW - gap, S(24), TRUE);
+            MoveWindow(btnOpenSaveDir_, inX + inW - openW, S(232), openW, S(24), TRUE);
+            MoveWindow(btnPrimaryGo_, inX, S(266), inW, S(32), TRUE);
         }
 
         // Ultra-compact Connected Body (hidden when collapsedMini_ == true!)
@@ -646,7 +659,13 @@ void TeaDrawWindow::drawOwnerButton(const DRAWITEMSTRUCT* dis) {
         } else if (pressed) {
             bg = theme_.cardBorder;
         }
-    } else if (id == ID_BTN_CLEAR_CLIP || id == ID_BTN_COPY_ADDR) {
+    } else if (id == ID_BTN_SAVE_DIR) {
+        useFont = fontSmall_;
+        bg      = pressed ? theme_.secondaryBtn : theme_.inputBg;
+        bd      = theme_.cardBorder;
+        text    = theme_.textPrimary;
+        radius  = S(4);
+    } else if (id == ID_BTN_CLEAR_CLIP || id == ID_BTN_COPY_ADDR || id == ID_BTN_OPEN_SAVE_DIR) {
         useFont = fontSmall_;
         if (pressed) bg = theme_.cardBorder;
     } else if (pressed) {
@@ -672,8 +691,8 @@ void TeaDrawWindow::drawOwnerButton(const DRAWITEMSTRUCT* dis) {
 
     drawRoundedBox(memDC, localRc, radius, bg, bd);
 
-    wchar_t caption[128] = {};
-    GetWindowTextW(dis->hwndItem, caption, 128);
+    wchar_t caption[512] = {};
+    GetWindowTextW(dis->hwndItem, caption, 512);
     SetBkMode(memDC, TRANSPARENT);
     SetTextColor(memDC, text);
     HGDIOBJ oldF = SelectObject(memDC, useFont);
@@ -703,6 +722,11 @@ void TeaDrawWindow::drawOwnerButton(const DRAWITEMSTRUCT* dis) {
         RECT textRc = localRc;
         textRc.left += S(15);
         DrawTextW(memDC, caption, -1, &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    } else if (id == ID_BTN_SAVE_DIR) {
+        RECT textRc = localRc;
+        textRc.left  += S(7);
+        textRc.right -= S(7);
+        DrawTextW(memDC, caption, -1, &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
     } else {
         DrawTextW(memDC, caption, -1, &localRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
@@ -847,8 +871,9 @@ void TeaDrawWindow::paintBackgroundAndCards(HDC hdc, int w, int h) {
                     drawLabel(inX, S(71),  L"昵称");
                     drawLabel(inX, S(119), L"房间地址 (直接粘贴房主地址)");
                     drawLabel(inX, S(167), L"房间密码 (选填)");
+                    drawLabel(inX, S(215), L"茶绘文件保存目录");
                     if (!toastText_.empty()) {
-                        RECT noteRc{inX, S(252), inX + inW, h - S(6)};
+                        RECT noteRc{inX, S(300), inX + inW, h - S(6)};
                         SetTextColor(memDC, (nickErrorHighlight_ || disconnectedAlert_) ? RGB(248, 113, 113) : theme_.greenText);
                         std::wstring hint = utf8ToWide(toastText_);
                         DrawTextW(memDC, hint.c_str(), -1, &noteRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1190,7 +1215,7 @@ void TeaDrawWindow::applyCspDockPosition() {
         y = cspRc.bottom - myH - 36;
     }
     if (x != myRc.left || y != myRc.top) {
-        SetWindowPos(hwnd_, HWND_TOPMOST, x, y, myW, myH, SWP_NOACTIVATE);
+        SetWindowPos(hwnd_, nullptr, x, y, myW, myH, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -1451,9 +1476,9 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 const bool duePostStroke = (needFullSweepAfterStroke_ && nowTick >= fullSweepDueTick_);
                 const bool recentUndo    = (CspProcessBridge::instance().msSinceLastUndoKey() < 800ULL);
                 const bool recentAction  = (CspProcessBridge::instance().msSinceLastEditAction() < 1200ULL);
-                // When the event-driven SubmitUndo observer is active, relax idle safety sweep from 900ms -> 1800ms
-                // (halving idle CSP layer-tree walks while preserving a reliable safety net for non-Undo ops).
-                const uint64_t idleSweepMs = CspDirectRasterBridge::instance().isCommitObserverActive() ? 1800ULL : 900ULL;
+                // Safety net for non-Undo ops (e.g. custom hotkeys toggling layer visibility/properties):
+                // 450ms while actively using CSP (idle >1000ms still returns at 0.00% CPU inside pollActiveNativeLayerDirect).
+                const uint64_t idleSweepMs = CspDirectRasterBridge::instance().isCommitObserverActive() ? 450ULL : 400ULL;
                 if (!initialDirectPushDone_ || duePostStroke || recentUndo || recentAction ||
                     (nowTick - lastFullSweepTick_) >= idleSweepMs) {
                     pollActiveNativeLayerDirect(false);
@@ -1504,9 +1529,11 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (id == ID_BTN_CREATE_MODE)   { onToggleCreateMode(); return 0; }
             if (id == ID_BTN_COLLAB_MODE)   { onToggleCollabMode(); return 0; }
-            if (id == ID_BTN_ATTACH_CLIP)   { onAttachClipFile(); return 0; }
-            if (id == ID_BTN_CLEAR_CLIP)    { onClearClipFile(); return 0; }
-            if (id == ID_BTN_COPY_ADDR)     { onCopyAddress(); return 0; }
+            if (id == ID_BTN_ATTACH_CLIP)    { onAttachClipFile(); return 0; }
+            if (id == ID_BTN_CLEAR_CLIP)     { onClearClipFile(); return 0; }
+            if (id == ID_BTN_SAVE_DIR)       { onChooseProjectSaveDir(); return 0; }
+            if (id == ID_BTN_OPEN_SAVE_DIR)  { onOpenProjectSaveDir(); return 0; }
+            if (id == ID_BTN_COPY_ADDR)      { onCopyAddress(); return 0; }
             if (id == ID_BTN_DOCK_MODE)      { onCycleDockMode(); return 0; }
             if (id == ID_BTN_TOGGLE_CURSORS) { onTogglePeerCursors(); return 0; }
             if (id == ID_BTN_COLLAPSE_MINI)  { onToggleCollapseMini(); return 0; }

@@ -486,6 +486,18 @@ std::vector<NativeCspLayerInfo> CspNativeBridge::listAllLayersRecursive() const 
     return out;
 }
 
+bool CspNativeBridge::isNativeLayerAlive(uintptr_t layerPtr, uintptr_t layerCtrl) const {
+    if (layerPtr <= 0x10000000ULL) return false;
+    if (!initialized_) return true; // Non-CSP test environment
+    auto all = listAllLayersRecursive();
+    for (const auto& l : all) {
+        if (l.ptr == layerPtr && (layerCtrl == 0 || l.ptrRef == layerCtrl)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 namespace {
 
 std::string cleanCspWindowTitleUtf8(const std::wstring& raw) {

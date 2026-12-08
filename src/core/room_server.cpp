@@ -953,6 +953,26 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
             if (!parent || !parent->meta.isFolder) {
                 meta.parentLayerId = 0;
             }
+        } else if (!meta.treePath.empty()) {
+            // Host bulk-imports an existing project tree in pre-order (parent folders arrive before children)
+            // before server IDs are assigned, so child layers initially arrive with parentLayerId=0 and their
+            // exact treePath (e.g. "0:FolderA/1:SubFolder/0:Layer1"). Resolve the deepest matching folder!
+            uint32_t bestParentId = 0;
+            size_t   bestPathLen  = 0;
+            for (const auto& existing : canvas_.layers()) {
+                if (!existing.meta.isFolder || existing.meta.treePath.empty()) continue;
+                const std::string& fp = existing.meta.treePath;
+                if (meta.treePath.size() > fp.size() + 1 &&
+                    meta.treePath[fp.size()] == '/' &&
+                    meta.treePath.compare(0, fp.size(), fp) == 0 &&
+                    fp.size() > bestPathLen) {
+                    bestPathLen  = fp.size();
+                    bestParentId = existing.meta.layerId;
+                }
+            }
+            if (bestParentId != 0) {
+                meta.parentLayerId = bestParentId;
+            }
         }
         if (meta.name.empty()) {
             std::string creatorNick = "画师" + std::to_string(uid);

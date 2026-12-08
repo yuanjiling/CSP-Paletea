@@ -103,7 +103,12 @@ void TeaDrawWindow::importExistingProjectLayersToRoom(uint16_t cw, uint16_t ch) 
         expectedDoc = boundDocRootPtr_;
     }
     HWND uiHwnd = hwnd_;
-    CspProcessBridge::instance().runOnCspMainThread([this, cw, ch, sessionGen, expectedDoc, uiHwnd]() {
+    hostImportInFlight_.store(true, std::memory_order_release);
+    const bool posted = CspProcessBridge::instance().runOnCspMainThread([this, cw, ch, sessionGen, expectedDoc, uiHwnd]() {
+        struct ImportInFlightGuard {
+            TeaDrawWindow* self;
+            ~ImportInFlightGuard() { self->hostImportInFlight_.store(false, std::memory_order_release); }
+        } importGuard{this};
         if (directSessionGen_.load(std::memory_order_acquire) != sessionGen) return;
         auto& native = CspNativeBridge::instance();
         auto& direct = CspDirectRasterBridge::instance();
@@ -174,18 +179,28 @@ void TeaDrawWindow::importExistingProjectLayersToRoom(uint16_t cw, uint16_t ch) 
             m.maskVisible     = direct.getNativeLayerMaskVisible(l.ptr);
             m.allowOthersEdit = true;
             m.treePath        = l.treePath;
+            bool alreadyTracked = false;
             {
                 std::lock_guard<std::mutex> lk(directSyncMutex_);
-                pendingUserNativePtrs_.insert(l.ptr);
-                pendingUserNativeLayers_.push_back(PendingLocalNativeLayer{
-                    l.ptr, l.ptrRef, l.isGroup, 0, l.nameUtf8, l.treePath});
-                if (!l.isGroup) {
-                    pendingInitialPushPtrs_.insert(l.ptr);
+                if (directPtrToRoom_.count(l.ptr) > 0 || pendingUserNativePtrs_.count(l.ptr) > 0) {
+                    alreadyTracked = true;
+                } else {
+                    pendingUserNativePtrs_.insert(l.ptr);
+                    pendingUserNativeLayers_.push_back(PendingLocalNativeLayer{
+                        l.ptr, l.ptrRef, l.isGroup, 0, l.parentPtr, l.nameUtf8, l.treePath});
+                    if (!l.isGroup) {
+                        pendingInitialPushPtrs_.insert(l.ptr);
+                    }
                 }
             }
-            client_.sendCreateLayerFull(m);
+            if (!alreadyTracked) {
+                client_.sendCreateLayerFull(m);
+            }
         }
     });
+    if (!posted) {
+        hostImportInFlight_.store(false, std::memory_order_release);
+    }
 }
 
 void TeaDrawWindow::pumpNextInitialUpload() {
@@ -635,11 +650,21 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                 if (it != roomToDirect_.end()) {
                     roomBoundOrder.push_back(rl.layerId);
                     ridToNative[rl.layerId] = {it->second.nativePtr, it->second.nativeCtrl};
-                    ridToWantParentRid[rl.layerId] = rl.parentLayerId;
+                    // If this layer has an unacknowledged local metadata/parent update in flight,
+                    // keep our desired local parentLayerId so remoteReorder never yanks a folder child out!
+                    const bool localMetaPending = (it->second.pendingMetaSentTick != 0 &&
+                                                   nowTick >= it->second.pendingMetaSentTick &&
+                                                   (nowTick - it->second.pendingMetaSentTick) < 4000ULL);
+                    ridToWantParentRid[rl.layerId] = localMetaPending
+                        ? it->second.lastParentLayerId
+                        : rl.parentLayerId;
                 }
             }
-            shouldApplyOrder = layerOrderSync_.shouldApplyRoomOrder(
-                roomBoundOrder, roomReorderSeq, roomReorderSenderUid, myUid, nowTick, userHoldingMouse, ackedReorderOpId);
+            // Never run remoteReorder while the host is still bulk-importing/binding its own local project tree!
+            if (pendingUserNativeLayers_.empty()) {
+                shouldApplyOrder = layerOrderSync_.shouldApplyRoomOrder(
+                    roomBoundOrder, roomReorderSeq, roomReorderSenderUid, myUid, nowTick, userHoldingMouse, ackedReorderOpId);
+            }
         }
         if (shouldApplyOrder) {
             CspProcessBridge::instance().runOnCspMainThread([this, sessionGenSnap, roomBoundOrder, ridToNative,
@@ -1037,6 +1062,9 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                 if (boundDocSnapForSync != 0 && native.getCurrentDocumentRootPtr() != boundDocSnapForSync) {
                     return;
                 }
+                if (!native.isNativeLayerAlive(metaPtr, metaCtrl)) {
+                    return;
+                }
                 if (needVisUpdate) {
                     direct.setNativeLayerVisibleOnMainThread(metaPtr, metaCtrl, targetVis);
                 }
@@ -1090,6 +1118,8 @@ void TeaDrawWindow::syncDirectNativeLayers() {
             bool needNativeRename = false;
             bool needInitialUpload = false;
             bool matchedUserLocal = false;
+            bool needParentBackfill = false;
+            LayerMeta parentBackfillMeta;
             {
                 std::lock_guard<std::mutex> lk(directSyncMutex_);
                 if (!pendingUserNativeLayers_.empty()) {
@@ -1120,13 +1150,31 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                         needNativeRename  = (!uTargetName.empty() && entry.nameUtf8 != uTargetName);
                         needInitialUpload = (!rl.isFolder && pendingInitialPushPtrs_.erase(uPtr) > 0);
 
+                        // Backfill parentLayerId if connected to an older relay server that didn't infer it from treePath
+                        uint32_t effectiveParentRid = rl.parentLayerId;
+                        if (effectiveParentRid == 0 && entry.nativeParentPtr != 0) {
+                            auto pIt = directPtrToRoom_.find(entry.nativeParentPtr);
+                            if (pIt != directPtrToRoom_.end()) {
+                                auto prIt = roomToDirect_.find(pIt->second);
+                                if (prIt != roomToDirect_.end() && prIt->second.isFolder) {
+                                    effectiveParentRid = pIt->second;
+                                    parentBackfillMeta = rl;
+                                    parentBackfillMeta.parentLayerId = effectiveParentRid;
+                                    needParentBackfill = true;
+                                }
+                            }
+                        }
+
                         DirectLayerBinding b;
                         b.roomLayerId       = rl.layerId;
                         b.nativePtr         = uPtr;
                         b.nativeCtrl        = uCtrl;
                         b.nativeNameUtf8    = uTargetName;
                         b.isFolder          = rl.isFolder;
-                        b.lastParentLayerId = rl.parentLayerId;
+                        b.lastParentLayerId = effectiveParentRid;
+                        if (needParentBackfill) {
+                            b.pendingMetaSentTick = GetTickCount64();
+                        }
                         // Lazy-allocated on first non-empty read/write (saves 70MB/layer on 5000x3541 projects!)
                         b.lastVisible       = rl.visible;
                         b.lastLocked        = rl.locked;
@@ -1142,6 +1190,17 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                 }
             }
             if (matchedUserLocal) {
+                if (needParentBackfill) {
+                    const uint32_t opId = client_.sendUpdateLayerTracked(parentBackfillMeta);
+                    if (opId != 0) {
+                        std::lock_guard<std::mutex> lk(directSyncMutex_);
+                        auto bIt = roomToDirect_.find(parentBackfillMeta.layerId);
+                        if (bIt != roomToDirect_.end()) {
+                            bIt->second.pendingMetaOpId = opId;
+                            bIt->second.pendingMetaSentTick = GetTickCount64();
+                        }
+                    }
+                }
                 const uint64_t localBindSessionGen = directSessionGen_.load(std::memory_order_acquire);
                 // Only rename when CSP gave it a generic default name ("图层 N"); never touch custom names!
                 CspProcessBridge::instance().runOnCspMainThread([this, localBindSessionGen, uPtr, uCtrl, uTargetName,
@@ -1353,11 +1412,12 @@ void TeaDrawWindow::syncDirectNativeLayers() {
         HWND uiHwnd              = hwnd_;
         const uint64_t sessionGen = directSessionGen_.load(std::memory_order_acquire);
 
+        const bool matchedLocalSnap = matchedLocalClipProject_;
         const bool posted = CspProcessBridge::instance().runOnCspMainThread([this, targetRid, isOwnLayer, isFolderLayer, targetParentRid,
                                                          targetParentNativePtr, targetParentNativeCtrl,
                                                          initVis, initClip, initLock,
                                                          initMaskVis, initOp, initBm, creatorNick, roomName,
-                                                         targetPath, bindExistingFirstOwn,
+                                                         targetPath, bindExistingFirstOwn, matchedLocalSnap,
                                                          cw, ch, uiHwnd, sessionGen, boundDocSnapForSync]() {
             if (sessionGen != directSessionGen_.load(std::memory_order_acquire)) return;
             auto& native = CspNativeBridge::instance();
@@ -1392,19 +1452,45 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                 }
             }
 
-            // 1b. Exact custom name match for returning Host/peer when treePath sibling index shifted
-            if (!gotBound && isOwnLayer && !roomName.empty() &&
-                !(isFolderLayer ? isDefaultCspFolderName(roomName) : isDefaultCspLayerName(roomName))) {
+            // 1b. Exact name match for returning Host/peer (or any layer in a matched local .clip project)
+            //     when treePath sibling index shifted by 1+ (prevents creating duplicate identical layers!)
+            const bool isDefaultName = (isFolderLayer ? isDefaultCspFolderName(roomName) : isDefaultCspLayerName(roomName));
+            if (!gotBound && !roomName.empty() &&
+                ((isOwnLayer && !isDefaultName) || matchedLocalSnap)) {
                 auto allLayers = native.listAllLayersRecursive();
                 std::lock_guard<std::mutex> lk(directSyncMutex_);
+                std::vector<NativeCspLayerInfo> sameParentCands;
+                std::vector<NativeCspLayerInfo> anyParentCands;
                 for (const auto& l : allLayers) {
                     if (l.isGroup == isFolderLayer && !isPaperLayerName(l.nameUtf8) && l.nameUtf8 == roomName &&
                         directPtrToRoom_.find(l.ptr) == directPtrToRoom_.end() &&
                         (isFolderLayer || direct.isWritableRasterLayer(l.ptr, cw, ch))) {
-                        boundInfo       = l;
-                        gotBound        = true;
+                        if (l.parentPtr == targetParentNativePtr) {
+                            sameParentCands.push_back(l);
+                        }
+                        anyParentCands.push_back(l);
+                    }
+                }
+                if (!isDefaultName) {
+                    if (!sameParentCands.empty()) {
+                        boundInfo = sameParentCands.front();
+                        gotBound = true;
                         boundByTreePath = true;
-                        break;
+                    } else if (!anyParentCands.empty()) {
+                        boundInfo = anyParentCands.front();
+                        gotBound = true;
+                        boundByTreePath = true;
+                    }
+                } else if (matchedLocalSnap) {
+                    // For generic names ("图层 1") on a matched local project, only bind if uniquely identified
+                    if (sameParentCands.size() == 1) {
+                        boundInfo = sameParentCands.front();
+                        gotBound = true;
+                        boundByTreePath = true;
+                    } else if (anyParentCands.size() == 1) {
+                        boundInfo = anyParentCands.front();
+                        gotBound = true;
+                        boundByTreePath = true;
                     }
                 }
             }
@@ -2330,12 +2416,37 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
                 client_.sendDeleteLayer(rid);
             }
 
+            // Never auto-register local layers/folders while the host is still importing its project tree,
+            // or while a peer who just rejoined on a matching local .clip is still binding incoming room layers!
+            const bool isHostNow = (myUid != 0 && myUid == client_.hostUserId());
+            const bool peerRejoinBindingWindow =
+                (!isHostNow && matchedLocalClipProject_ &&
+                 ((joinConnectedTick_ != 0 && (GetTickCount64() - joinConnectedTick_) < 1500ULL) ||
+                  client_.snapshotInProgress()));
+            bool allRoomLayersAccounted = true;
+            if (!isHostNow && matchedLocalClipProject_) {
+                std::lock_guard<std::mutex> lk(directSyncMutex_);
+                for (const auto& rl : roomLayers) {
+                    if (roomToDirect_.count(rl.layerId) == 0 &&
+                        skipNativeRoomLayers_.count(rl.layerId) == 0 &&
+                        locallyDeletedRoomLayers_.count(rl.layerId) == 0) {
+                        allRoomLayersAccounted = false;
+                        break;
+                    }
+                }
+            }
+            const bool allowLocalAutoRegister =
+                !hostImportInFlight_.load(std::memory_order_acquire) &&
+                !peerRejoinBindingWindow &&
+                allRoomLayersAccounted;
+
             // Detect newly created local Layer Folders ("图层组") in the bound document and sync them to the room!
             std::vector<LayerMeta> newFoldersToCreate;
             {
                 std::lock_guard<std::mutex> lk(directSyncMutex_);
                 const bool inBoundDocF = (boundDocRootPtr_ != 0 && curDocRoot == boundDocRootPtr_);
-                if (inBoundDocF && creatingNativeForRoom_.empty()) {
+                if (allowLocalAutoRegister && inBoundDocF &&
+                    creatingNativeForRoom_.empty() && pendingUserNativePtrs_.empty()) {
                     for (const auto& nl : allAlive) {
                         if (!nl.isGroup || nl.ptr == 0 || nl.ptrRef == 0) continue;
                         if (directPtrToRoom_.find(nl.ptr) != directPtrToRoom_.end()) continue;
@@ -2367,7 +2478,7 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
 
                         pendingUserNativePtrs_.insert(nl.ptr);
                         pendingUserNativeLayers_.push_back(PendingLocalNativeLayer{
-                            nl.ptr, nl.ptrRef, true, parentRid, nl.nameUtf8, nl.treePath});
+                            nl.ptr, nl.ptrRef, true, parentRid, nl.parentPtr, nl.nameUtf8, nl.treePath});
                         newFoldersToCreate.push_back(std::move(fm));
                     }
                 }
@@ -2377,6 +2488,17 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
             }
         }
 
+        const bool isJoinerOnLocalClip =
+            (client_.localUserId() != 0 && client_.localUserId() != client_.hostUserId() && matchedLocalClipProject_);
+        const bool allowLocalLayerAutoRegister =
+            !hostImportInFlight_.load(std::memory_order_acquire) &&
+            !client_.snapshotInProgress() &&
+            !(isJoinerOnLocalClip &&
+              joinConnectedTick_ != 0 && (GetTickCount64() - joinConnectedTick_) < 1500ULL);
+        std::vector<LayerMeta> roomLayersForBindCheck;
+        if (!useFast && allowLocalLayerAutoRegister && isJoinerOnLocalClip) {
+            roomLayersForBindCheck = client_.getLayerList();
+        }
         uint32_t roomLid = 0;
         uint64_t seqSnap = 0;
         int prevL = 0, prevT = 0, prevR = 0, prevB = 0;
@@ -2397,10 +2519,23 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
                     prevR = bIt->second.prevExtR;
                     prevB = bIt->second.prevExtB;
                 }
-            } else if (!useFast && inBoundDoc &&
+            } else if (!useFast && allowLocalLayerAutoRegister && inBoundDoc &&
                        creatingNativeForRoom_.empty() &&
-                       pendingUserNativePtrs_.find(cur.ptr) == pendingUserNativePtrs_.end()) {
-                needRegisterLocalNative = true;
+                       pendingUserNativePtrs_.empty()) {
+                bool pendingRoomBind = false;
+                if (isJoinerOnLocalClip) {
+                    for (const auto& rl : roomLayersForBindCheck) {
+                        if (roomToDirect_.count(rl.layerId) == 0 &&
+                            skipNativeRoomLayers_.count(rl.layerId) == 0 &&
+                            locallyDeletedRoomLayers_.count(rl.layerId) == 0) {
+                            pendingRoomBind = true;
+                            break;
+                        }
+                    }
+                }
+                if (!pendingRoomBind) {
+                    needRegisterLocalNative = true;
+                }
             }
         }
 
@@ -2445,8 +2580,9 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
             {
                 std::lock_guard<std::mutex> lk(directSyncMutex_);
                 pendingUserNativePtrs_.insert(cur.ptr);
+                const uintptr_t curNativeParentPtr = (aIt != aliveByPtr.end()) ? aIt->second->parentPtr : 0;
                 pendingUserNativeLayers_.push_back(PendingLocalNativeLayer{
-                    cur.ptr, cur.ptrRef, false, parentRid, cur.nameUtf8, m.treePath});
+                    cur.ptr, cur.ptrRef, false, parentRid, curNativeParentPtr, cur.nameUtf8, m.treePath});
                 pendingInitialPushPtrs_.insert(cur.ptr);
             }
             client_.sendCreateLayerFull(m);

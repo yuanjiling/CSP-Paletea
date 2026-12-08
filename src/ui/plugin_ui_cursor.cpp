@@ -622,16 +622,16 @@ void TeaDrawWindow::sendLocalCspCursorIfMoved() {
     const SHORT lbtnRaw    = GetAsyncKeyState(VK_LBUTTON);
     const bool drawing     = ((lbtnRaw & 0x8000) != 0);
     const bool clickedSinceLast = ((lbtnRaw & 0x0001) != 0);
-    if ((drawing || clickedSinceLast) && isCspForegroundForOverlay()) {
-        HWND fg = GetForegroundWindow();
-        if (fg != hwnd_ && (!hwnd_ || !IsChild(hwnd_, fg))) {
-            CspProcessBridge::instance().recordDirectCanvasEdit(false);
-            if (!drawing && clickedSinceLast && directRasterMode_ && !wasPenDownOnCanvas_) {
-                // Quick tap (<33ms) or Transform/Liquify dialog click inside CSP:
-                // clear undo-protection immediately and trigger a prompt full sweep!
-                needFullSweepAfterStroke_ = true;
-                fullSweepDueTick_         = nowTick + 120ULL;
-            }
+    const bool cspPanelActive = isCspForegroundForOverlay();
+    HWND fg = cspPanelActive ? GetForegroundWindow() : nullptr;
+    const bool clickingInsideCsp = cspPanelActive && (fg != hwnd_ && (!hwnd_ || !IsChild(hwnd_, fg)));
+    if ((drawing || clickedSinceLast) && clickingInsideCsp) {
+        CspProcessBridge::instance().recordDirectCanvasEdit(false);
+        if (!drawing && clickedSinceLast && directRasterMode_ && !wasPenDownOnCanvas_) {
+            // Quick tap (<33ms) inside CSP (e.g. Layer Palette eye/lock/clip/opacity button):
+            // trigger an instant 25ms full sweep instead of waiting for the 1.8s idle sweep!
+            needFullSweepAfterStroke_ = false;
+            SetTimer(hwnd_, kTimerCommitSyncId, 25, nullptr);
         }
     }
 
@@ -650,6 +650,12 @@ void TeaDrawWindow::sendLocalCspCursorIfMoved() {
         wasLButtonDownForDefer_ = false;
         if (directRasterMode_) {
             retryFailedRemoteWritesDirect();
+            if (clickingInsideCsp) {
+                // Non-canvas click/drag release inside CSP (Layer Palette eye toggle, opacity slider,
+                // blend mode dropdown, lock/clipping mask, layer drag-reorder — most don't fire SubmitUndo!):
+                // sweep layer metadata 25ms after mouse-up so visibility/opacity syncs almost instantaneously!
+                SetTimer(hwnd_, kTimerCommitSyncId, 25, nullptr);
+            }
         }
     }
     if (drawing) {

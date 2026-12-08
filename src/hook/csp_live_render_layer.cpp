@@ -101,7 +101,13 @@ bool CspLiveRenderLayer::scanPeImage(const uint8_t* scanBase, uint32_t scanSize,
     }
 
     // 2. Dynamic Command Tokens + CommandLookup + CommandDispatch
+    // Note: "layerrasternew" opens the modal "New Raster Layer..." confirmation dialog!
+    // Always prefer the silent, no-dialog Layer Palette commands:
+    //   1) "layernew"           (0x01720001 - silent New Raster Layer, matches Layer Palette button)
+    //   2) "layerrasterclornew" (0x01720002 - silent New Color Raster Layer, CSP's built-in spelling)
     uint32_t invertTokenRva = 0;
+    uint32_t layerNewSilentTokRva = 0;
+    uint32_t rasterColorSilentTokRva = 0;
     std::vector<std::string> seenFolderCmdNames;
     for (uint32_t at : code.Find("4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E9 ?? ?? ?? ??")) {
         const uint32_t strRva = code.Relative(at, 3, 7);
@@ -111,8 +117,11 @@ bool CspLiveRenderLayer::scanPeImage(const uint8_t* scanBase, uint32_t scanSize,
         if (!invertTokenRva && matchesStr(strRva, "layeradjustmentinvertnew")) {
             invertTokenRva = tokRva;
         }
-        if (!out.rasterNewTokenRva && (matchesStr(strRva, "layerrasternew") || matchesStr(strRva, "newrasterlayer"))) {
-            out.rasterNewTokenRva = tokRva;
+        if (!layerNewSilentTokRva && matchesStr(strRva, "layernew")) {
+            layerNewSilentTokRva = tokRva;
+        } else if (!rasterColorSilentTokRva &&
+                   (matchesStr(strRva, "layerrasterclornew") || matchesStr(strRva, "layerrastercolornew"))) {
+            rasterColorSilentTokRva = tokRva;
         } else if (!out.folderNewTokenRva && (matchesStr(strRva, "layerfoldernew") ||
                                               matchesStr(strRva, "newlayerfolder") ||
                                               matchesStr(strRva, "layernewfolder") ||
@@ -152,6 +161,7 @@ bool CspLiveRenderLayer::scanPeImage(const uint8_t* scanBase, uint32_t scanSize,
             }
         }
     }
+    out.rasterNewTokenRva = layerNewSilentTokRva ? layerNewSilentTokRva : rasterColorSilentTokRva;
 
     if (invertTokenRva) {
         uint32_t lookup = 0;
@@ -655,7 +665,7 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
             reinterpret_cast<void*>(ptrOf(res.submitUndoRva)));
     }
 
-    if (res.rasterNewTokenRva)     writeLiveLog("Located dynamic layerrasternew command token!");
+    if (res.rasterNewTokenRva)     writeLiveLog("Located dynamic layernew (no-dialog raster layer) command token!");
     if (res.folderNewTokenRva)     writeLiveLog("Located dynamic layerfoldernew command token!");
     if (res.layerDeleteTokenRva)   writeLiveLog("Located dynamic layerdelete command token!");
     if (res.layerMoveUpTokenRva)   writeLiveLog("Located dynamic layerorderup command token!");

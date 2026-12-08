@@ -184,6 +184,9 @@ private:
     void onCopyAddress();
     void onCycleHostAddress();
     bool canCycleHostAddress() const;
+    void onChooseProjectSaveDir();
+    void onOpenProjectSaveDir();
+    void refreshSaveDirButtonText();
     void onCycleDockMode();
     void applyCspDockPosition();
     void onPeerNewLayer();
@@ -233,6 +236,8 @@ private:
     HWND btnCollabMode_    = nullptr;
     HWND btnAttachClip_    = nullptr;
     HWND btnClearClip_     = nullptr;
+    HWND btnSaveDir_       = nullptr;
+    HWND btnOpenSaveDir_   = nullptr;
     HWND btnPrimaryGo_     = nullptr;
 
     // Host create-mode (local direct vs remote multi-room server)
@@ -359,15 +364,17 @@ private:
     };
     std::deque<FailedRemoteWriteRect>                 failedRemoteWriteRects_;
     struct PendingLocalNativeLayer {
-        uintptr_t   ptr           = 0;
-        uintptr_t   ptrRef        = 0;
-        bool        isFolder      = false;
-        uint32_t    parentLayerId = 0;
+        uintptr_t   ptr             = 0;
+        uintptr_t   ptrRef          = 0;
+        bool        isFolder        = false;
+        uint32_t    parentLayerId   = 0;
+        uintptr_t   nativeParentPtr = 0;
         std::string nameUtf8;
         std::string treePath;
     };
     std::deque<PendingLocalNativeLayer>               pendingUserNativeLayers_;
     std::unordered_set<uintptr_t>                     pendingUserNativePtrs_;
+    std::atomic<bool>                                 hostImportInFlight_{false};
     std::atomic<bool>                                 directPollInFlight_{false};
     std::shared_ptr<std::atomic<bool>>                cspCommitQueued_    = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>>                cspKeyWakeupQueued_ = std::make_shared<std::atomic<bool>>(false);

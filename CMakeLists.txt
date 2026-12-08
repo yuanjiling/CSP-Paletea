@@ -105,6 +105,7 @@ target_link_libraries(CSPPaleteaPlugin PRIVATE
     comdlg32
     comctl32
     shell32
+    ole32
     ws2_32
 )
 set_target_properties(CSPPaleteaPlugin PROPERTIES

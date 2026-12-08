@@ -69,6 +69,8 @@ enum ControlId : int {
     ID_BTN_COLLAB_MODE,
     ID_BTN_ATTACH_CLIP,
     ID_BTN_CLEAR_CLIP,
+    ID_BTN_SAVE_DIR,
+    ID_BTN_OPEN_SAVE_DIR,
     ID_BTN_PRIMARY_GO,
     ID_BTN_COPY_ADDR,
     ID_BTN_TOGGLE_CURSORS,
@@ -250,9 +252,9 @@ inline std::wstring getPaleteaConfigPathW() {
 }
 
 inline std::wstring loadConfigStrW(const wchar_t* section, const wchar_t* key, const wchar_t* defVal = L"") {
-    wchar_t buf[256] = {};
+    wchar_t buf[1024] = {};
     std::wstring ini = getPaleteaConfigPathW();
-    GetPrivateProfileStringW(section, key, defVal, buf, 255, ini.c_str());
+    GetPrivateProfileStringW(section, key, defVal, buf, 1023, ini.c_str());
     return buf;
 }
 
@@ -279,6 +281,50 @@ inline void savePort(uint16_t port) {
 
 inline bool loadSavedCreateOnRemoteServer() { return loadConfigStrW(L"Server", L"CreateOnRemoteServer", L"0") == L"1"; }
 inline void saveCreateOnRemoteServer(bool remote) { saveConfigStrW(L"Server", L"CreateOnRemoteServer", remote ? L"1" : L"0"); }
+
+inline std::filesystem::path getDefaultProjectSaveDirPath() {
+    wchar_t docsPath[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docsPath)) || !docsPath[0]) {
+        GetTempPathW(MAX_PATH, docsPath);
+    }
+    return std::filesystem::path(docsPath) / L"CSPPaletea_Projects";
+}
+
+inline std::wstring loadSavedProjectSaveDirW() {
+    return loadConfigStrW(L"User", L"ProjectSaveDir", L"");
+}
+
+inline void saveProjectSaveDirW(const std::wstring& dir) {
+    saveConfigStrW(L"User", L"ProjectSaveDir", dir);
+}
+
+inline std::filesystem::path resolveEffectiveProjectSaveDir(bool ensureExists = true) {
+    std::wstring custom = loadSavedProjectSaveDirW();
+    std::error_code ec;
+    if (!custom.empty()) {
+        std::filesystem::path p(custom);
+        if (!ensureExists) {
+            return p;
+        }
+        std::filesystem::create_directories(p, ec);
+        if (!ec && std::filesystem::is_directory(p, ec)) {
+            return p;
+        }
+    }
+    std::filesystem::path defDir = getDefaultProjectSaveDirPath();
+    if (ensureExists) {
+        std::filesystem::create_directories(defDir, ec);
+    }
+    return defDir;
+}
+
+inline std::wstring formatProjectSaveDirLabelW() {
+    std::wstring custom = loadSavedProjectSaveDirW();
+    if (custom.empty()) {
+        return L"选择文件保存目录";
+    }
+    return custom;
+}
 
 inline uint64_t loadSavedHostToken(const std::string& roomKey) {
     if (roomKey.empty()) return 0;

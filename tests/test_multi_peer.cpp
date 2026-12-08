@@ -2960,6 +2960,63 @@ int main() {
         procBridge.setCommitWakeupCallback(nullptr);
     }
 
+    // 49. Verify host bulk-import of existing folder tree preserves parentLayerId (including nested & slash-named folders)
+    {
+        RoomConfig fcfg;
+        fcfg.roomName = "FolderImportRoom";
+        fcfg.port = 0;
+        fcfg.canvasWidth = 256;
+        fcfg.canvasHeight = 256;
+        fcfg.autoCreatePeerLayer = false;
+
+        RoomServer fsrv;
+        std::string ferr;
+        EXPECT(fsrv.start(fcfg, &ferr), "FolderImport test server starts");
+        const uint16_t fport = fsrv.boundPort();
+
+        RoomClient hostCli;
+        EXPECT(hostCli.connectToRoom("127.0.0.1", fport, "Host", "", &ferr), "FolderImport host connects");
+
+        auto makeImport = [](const std::string& name, bool isFolder, const std::string& treePath) {
+            LayerMeta m;
+            m.name = name;
+            m.isFolder = isFolder;
+            m.parentLayerId = 0; // Bulk import before server IDs exist
+            m.treePath = treePath;
+            m.allowOthersEdit = true;
+            return m;
+        };
+
+        hostCli.sendCreateLayerFull(makeImport("背景", false, "0:背景"));
+        hostCli.sendCreateLayerFull(makeImport("光/影组", true, "1:光/影组"));
+        hostCli.sendCreateLayerFull(makeImport("子组", true, "1:光/影组/0:子组"));
+        hostCli.sendCreateLayerFull(makeImport("阴影层", false, "1:光/影组/0:子组/0:阴影层"));
+        hostCli.sendCreateLayerFull(makeImport("高光层", false, "1:光/影组/1:高光层"));
+
+        EXPECT(waitUntil([&]() { return hostCli.getLayerList().size() == 5; }),
+               "FolderImport host received all 5 imported layers/folders");
+
+        auto layers = hostCli.getLayerList();
+        uint32_t rootFolderId = 0, subFolderId = 0;
+        uint32_t bgParent = 999, subParent = 999, shadowParent = 999, hiParent = 999;
+        for (const auto& l : layers) {
+            if (l.name == "背景") bgParent = l.parentLayerId;
+            if (l.name == "光/影组") rootFolderId = l.layerId;
+            if (l.name == "子组") { subFolderId = l.layerId; subParent = l.parentLayerId; }
+            if (l.name == "阴影层") shadowParent = l.parentLayerId;
+            if (l.name == "高光层") hiParent = l.parentLayerId;
+        }
+        EXPECT(rootFolderId != 0 && subFolderId != 0 &&
+               bgParent == 0 &&
+               subParent == rootFolderId &&
+               shadowParent == subFolderId &&
+               hiParent == rootFolderId,
+               "Bulk-imported existing project preserves exact folder & nested subfolder parentLayerId from treePath");
+
+        hostCli.disconnect();
+        fsrv.stop();
+    }
+
     std::cout << "=== ALL TESTS PASSED! ===\n";
     return 0;
 }

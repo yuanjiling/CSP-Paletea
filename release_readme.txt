@@ -1,8 +1,12 @@
 CSP 茶绘插件安装说明
 
+前置插件（必装）
+本插件需要前置插件「CSP 流畅调色」来解锁 CSP 的插件运行环境，请先前往其 Releases 页面下载并按说明安装：
+  https://github.com/MMmmmoko/ClipStudioPaint-Smooth-Color-Adjustment
+
 插件安装
-1.关闭CSP，将整个 PlugIn 文件夹复制粘贴到 CLIP STUDIO PAINT 目录下。
-2.在CSP的顶部栏 - 滤镜 - CSP茶绘 或直接按 Ctrl+Shift+D 打开茶绘面板。
+1. 将整个 PlugIn 文件夹复制粘贴到 CLIP STUDIO PAINT 目录下。
+2. 打开 CSP，通过顶部栏「滤镜 → CSP茶绘」或直接按 Ctrl+Shift+D 打开茶绘面板。
 
 异地组网
 开袋即食
