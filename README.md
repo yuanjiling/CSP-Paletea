@@ -1,6 +1,6 @@
 # CSP-Paletea（CSP茶绘）
 
-Clip Studio Paint 多人实时茶绘插件，支持局域网 / 异地组网直连 / 服务器开房。
+Clip Studio Paint 茶绘插件，支持局域网 / 异地组网直连 / 服务器开房。
 
 ## 使用方法
 
