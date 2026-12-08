@@ -31,12 +31,16 @@
 /CSPPaleteaPlugin.lib
 /CSPPaleteaClient.exe
 /CSPPaleteaServer.exe
+/csp-paletea-drawpile-server
+/csp-paletea-drawpile-server.exe
+/csp-paletea-drawpile-server-linux.tar.gz
 /csp_paletea_tests.exe
 
 # Local one-click helpers
 /run_dual_test.bat
 /run_peer2_simulator.bat
 /install_to_csp.bat
+/package_for_friend.bat
 
 # Optional local checkout of the external build dependency
 /third_party/CSP-Smooth-Color/
