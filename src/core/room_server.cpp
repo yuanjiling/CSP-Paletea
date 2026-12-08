@@ -708,6 +708,16 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
             wext.roomId         = roomId_;
             wext.hostToken      = (isRemoteServer_ && uid == hostUserId_) ? hostToken_ : 0;
             wext.isRemoteServer = isRemoteServer_;
+            wext.welcomeHasProjectMeta = true;
+            if (!config_.baseProjectFileName.empty() && !config_.baseProjectBytes.empty()) {
+                wext.hasBaseProject      = true;
+                wext.baseProjectFileName = config_.baseProjectFileName;
+                wext.baseProjectCrc32    = computeCrc32(config_.baseProjectBytes.data(), config_.baseProjectBytes.size());
+            } else if (incomingProjActive_ && !incomingProjName_.empty()) {
+                wext.hasBaseProject      = true;
+                wext.baseProjectFileName = incomingProjName_;
+                wext.baseProjectCrc32    = incomingProjCrc_;
+            }
 
             Frame welcome;
             welcome.header.type = MsgType::Welcome;
@@ -804,53 +814,60 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
                     sl.payload = lw.take();
                     sendFrameToConn(conn, sl, true);
 
-                    if (layer.rgba.size() != static_cast<size_t>(snapW) * snapH * 4) continue;
-                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(layer.rgba.data());
-                    for (uint16_t ty = 0; ty < snapH; ty = static_cast<uint16_t>(ty + kSnapshotTileSize)) {
+                    if (layer.meta.isFolder || layer.pixels.empty()) continue;
+                    // Group allocated 64x64 sparse tiles into 256x256 snapshot blocks (O(painted tiles), 0ms on blank layers!)
+                    std::unordered_map<uint32_t, bool> nonEmptyBlocks;
+                    for (const auto& kv : layer.pixels.tiles()) {
+                        const uint16_t gx = static_cast<uint16_t>(SparseTileSurface::keyTileX(kv.first) * SparseTileSurface::kTileDim);
+                        const uint16_t gy = static_cast<uint16_t>(SparseTileSurface::keyTileY(kv.first) * SparseTileSurface::kTileDim);
+                        if (gx >= snapW || gy >= snapH) continue;
+                        const uint16_t bx = static_cast<uint16_t>(gx / kSnapshotTileSize);
+                        const uint16_t by = static_cast<uint16_t>(gy / kSnapshotTileSize);
+                        nonEmptyBlocks[(static_cast<uint32_t>(by) << 16) | bx] = true;
+                    }
+                    std::vector<uint32_t> sortedBlocks;
+                    sortedBlocks.reserve(nonEmptyBlocks.size());
+                    for (const auto& kv : nonEmptyBlocks) sortedBlocks.push_back(kv.first);
+                    std::sort(sortedBlocks.begin(), sortedBlocks.end());
+
+                    for (uint32_t bKey : sortedBlocks) {
+                        if (conn->closed.load(std::memory_order_acquire)) break;
+                        const uint16_t tx = static_cast<uint16_t>((bKey & 0xFFFFu) * kSnapshotTileSize);
+                        const uint16_t ty = static_cast<uint16_t>(((bKey >> 16) & 0xFFFFu) * kSnapshotTileSize);
+                        if (tx >= snapW || ty >= snapH) continue;
+                        const uint16_t tw = static_cast<uint16_t>(std::min<int>(kSnapshotTileSize, snapW - tx));
                         const uint16_t th = static_cast<uint16_t>(std::min<int>(kSnapshotTileSize, snapH - ty));
-                        for (uint16_t tx = 0; tx < snapW; tx = static_cast<uint16_t>(tx + kSnapshotTileSize)) {
-                            const uint16_t tw = static_cast<uint16_t>(std::min<int>(kSnapshotTileSize, snapW - tx));
-                            bool hasPixels = false;
-                            for (uint16_t r = 0; r < th && !hasPixels; ++r) {
-                                const uint32_t* rowPtr = p32 + static_cast<size_t>(ty + r) * snapW + tx;
-                                for (uint16_t c = 0; c < tw; ++c) {
-                                    if ((rowPtr[c] & 0xFF000000u) != 0u) {
-                                        hasPixels = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (!hasPixels) continue;
 
-                            chunkBuf.resize(static_cast<size_t>(tw) * th * 4);
-                            for (uint16_t r = 0; r < th; ++r) {
-                                const size_t off = (static_cast<size_t>(ty + r) * snapW + tx) * 4;
-                                std::memcpy(chunkBuf.data() + static_cast<size_t>(r) * tw * 4,
-                                            layer.rgba.data() + off,
-                                            static_cast<size_t>(tw) * 4);
-                            }
-                            TilePatchCmd tc;
-                            tc.layerId = layer.meta.layerId;
-                            tc.x = tx; tc.y = ty; tc.w = tw; tc.h = th;
-                            tc.rleRGBA = rleEncodeRGBA(chunkBuf.data(), static_cast<size_t>(tw) * th);
+                        chunkBuf.resize(static_cast<size_t>(tw) * th * 4);
+                        layer.pixels.readRectRGBA(tx, ty, tw, th, chunkBuf.data());
+                        if (SparseTileSurface::isBufferAllZero(chunkBuf.data(), chunkBuf.size())) continue;
 
-                            Frame st;
-                            st.header.type = MsgType::SnapshotTile;
-                            st.header.seq  = snapBeginSeq;
-                            st.payload     = encodeTilePatch(tc);
-                            sendFrameToConn(conn, st, true);
-                        }
+                        TilePatchCmd tc;
+                        tc.layerId = layer.meta.layerId;
+                        tc.x = tx; tc.y = ty; tc.w = tw; tc.h = th;
+                        tc.rleRGBA = rleEncodeRGBA(chunkBuf.data(), static_cast<size_t>(tw) * th);
+
+                        Frame st;
+                        st.header.type = MsgType::SnapshotTile;
+                        st.header.seq  = snapBeginSeq;
+                        st.payload     = encodeTilePatch(tc);
+                        sendFrameToConn(conn, st, true);
                     }
                 }
             } else {
                 // Backward compatibility for legacy clients (no kClientCapChunkedSnapshot):
                 // Encode inline SnapshotLayer when it fits under kMaxFramePayload; if a huge dense layer
                 // exceeds the 32 MiB legacy frame cap, send an explicit upgrade notice instead of silently dropping pixels!
+                std::vector<uint8_t> legacyFullBuf;
                 for (const Layer& layer : snapshotLayers) {
                     if (conn->closed.load(std::memory_order_acquire)) break;
                     std::vector<uint8_t> metaBytes = encodeLayerMeta(layer.meta);
-                    std::vector<uint8_t> rle = rleEncodeRGBA(layer.rgba.data(),
-                                                             static_cast<size_t>(snapW) * snapH);
+                    std::vector<uint8_t> rle;
+                    if (!layer.meta.isFolder) {
+                        layer.pixels.readFullRGBA(snapW, snapH, legacyFullBuf);
+                        // Legacy caps=0 clients only decode classic pixel RLE (not PZ01)
+                        rle = rleEncodeRGBA(legacyFullBuf.data(), static_cast<size_t>(snapW) * snapH, false);
+                    }
                     const size_t totalPayload = 8u + metaBytes.size() + rle.size();
                     if (totalPayload > kMaxFramePayload) {
                         legacyTooLarge = true;
@@ -1028,7 +1045,8 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
             PendingStrokeUndo pu;
             pu.layerId = cmd.layerId;
             if (const Layer* l = canvas_.findLayer(cmd.layerId)) {
-                pu.beforeLayerRGBA = l->rgba;
+                pu.beforeLayer = l->pixels;
+                pu.hasBefore   = true;
             }
             pendingUndo_[uid] = std::move(pu);
         }
@@ -1045,20 +1063,14 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
                 }
                 if (cmd.strokeEnd) {
                     if (it->second.maxX >= it->second.minX && it->second.maxY >= it->second.minY &&
-                        !it->second.beforeLayerRGBA.empty()) {
+                        it->second.hasBefore) {
                         uint16_t rx = static_cast<uint16_t>(it->second.minX);
                         uint16_t ry = static_cast<uint16_t>(it->second.minY);
                         uint16_t rw = static_cast<uint16_t>(it->second.maxX - it->second.minX + 1);
                         uint16_t rh = static_cast<uint16_t>(it->second.maxY - it->second.minY + 1);
 
                         std::vector<uint8_t> beforeRect(static_cast<size_t>(rw) * rh * 4);
-                        const uint16_t cw = canvas_.width();
-                        for (uint16_t r = 0; r < rh; ++r) {
-                            const size_t off = (static_cast<size_t>(ry + r) * cw + rx) * 4;
-                            std::memcpy(beforeRect.data() + static_cast<size_t>(r) * rw * 4,
-                                        it->second.beforeLayerRGBA.data() + off,
-                                        static_cast<size_t>(rw) * 4);
-                        }
+                        it->second.beforeLayer.readRectRGBA(rx, ry, rw, rh, beforeRect.data());
                         std::vector<uint8_t> beforeRle = rleEncodeRGBA(beforeRect.data(), static_cast<size_t>(rw) * rh);
                         std::vector<uint8_t> afterRle;
                         canvas_.extractRegionRle(cmd.layerId, rx, ry, rw, rh, afterRle);

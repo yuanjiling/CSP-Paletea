@@ -18,6 +18,7 @@ struct LayerOrderSyncState {
     std::vector<uint32_t> lastAppliedRoomOrder;
     uint64_t              lastAppliedReorderSeq   = 0;
     std::vector<uint32_t> pendingLocalReorder;
+    uint32_t              pendingLocalOpId        = 0; // Deterministic clientOpId ack (replaces RTT guessing!)
     uint64_t              pendingLocalReorderTick = 0;
     int                   remoteApplyInFlight     = 0;
     bool                  needAlignAfterBind      = false;
@@ -37,6 +38,7 @@ struct LayerOrderSyncState {
         lastAppliedRoomOrder.clear();
         lastAppliedReorderSeq = 0;
         pendingLocalReorder.clear();
+        pendingLocalOpId = 0;
         pendingLocalReorderTick = 0;
         remoteApplyInFlight = 0;
         needAlignAfterBind = false;
@@ -44,6 +46,12 @@ struct LayerOrderSyncState {
 
     void markRemoteLayerBound() {
         needAlignAfterBind = true;
+    }
+
+    void setPendingLocalReorderOpId(uint32_t opId) {
+        if (opId != 0 && !pendingLocalReorder.empty()) {
+            pendingLocalOpId = opId;
+        }
     }
 
     // Decide whether syncDirectNativeLayers() should move native CSP layers to match `roomBoundOrder`.
@@ -54,7 +62,8 @@ struct LayerOrderSyncState {
                               uint8_t roomReorderSenderUid,
                               uint8_t myUid,
                               uint64_t nowTick,
-                              bool userHoldingMouse) {
+                              bool userHoldingMouse,
+                              uint32_t ackedReorderOpId = 0) {
         if (remoteApplyInFlight > 0 || roomBoundOrder.size() < 2) {
             return false;
         }
@@ -65,23 +74,32 @@ struct LayerOrderSyncState {
                                       roomReorderSenderUid != myUid;
 
         if (!pendingLocalReorder.empty()) {
-            if (roomBoundOrder == pendingLocalReorder) {
-                // Server echoed our own reorder cleanly: CSP already has this exact order.
+            const bool ackedByOpId = (pendingLocalOpId != 0 && ackedReorderOpId >= pendingLocalOpId);
+            if (ackedByOpId || (pendingLocalOpId == 0 && roomBoundOrder == pendingLocalReorder)) {
+                // Server deterministically acked our own reorder via clientOpId (or legacy exact-order match).
                 pendingLocalReorder.clear();
+                pendingLocalOpId        = 0;
                 pendingLocalReorderTick = 0;
                 lastAppliedRoomOrder    = roomBoundOrder;
                 lastAppliedReorderSeq   = roomReorderSeq;
                 needAlignAfterBind      = false;
-                return false;
-            }
-            const bool timedOut = (nowTick >= pendingLocalReorderTick &&
-                                   (nowTick - pendingLocalReorderTick) >= kPendingLocalTimeoutMs);
-            if (isRemoteReorder || timedOut) {
-                pendingLocalReorder.clear();
-                pendingLocalReorderTick = 0;
+                if (roomBoundOrder == lastObservedCspOrder) {
+                    return false;
+                }
+                // A concurrent remote reorder happened after ours; let normal apply handle reconciliation!
             } else {
-                // Our own local reorder is still in-flight over the network: do NOT snap back!
-                return false;
+                // Only use timeout fallback for legacy servers that don't echo clientOpId (or extreme >8s loss)
+                const uint64_t timeoutLimit = (pendingLocalOpId != 0) ? 8000ULL : kPendingLocalTimeoutMs;
+                const bool timedOut = (nowTick >= pendingLocalReorderTick &&
+                                       (nowTick - pendingLocalReorderTick) >= timeoutLimit);
+                if (isRemoteReorder || timedOut) {
+                    pendingLocalReorder.clear();
+                    pendingLocalOpId        = 0;
+                    pendingLocalReorderTick = 0;
+                } else {
+                    // Our own local reorder is still in-flight over the network: do NOT snap back!
+                    return false;
+                }
             }
         }
 

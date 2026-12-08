@@ -3,6 +3,7 @@
 #include "csp_paletea/csp_native_bridge.h"
 #include "csp_paletea/file_sync_bridge.h"
 #include "csp_paletea/layer_order_sync.h"
+#include "csp_paletea/net_utils.h"
 #include "csp_paletea/room_client.h"
 #include "csp_paletea/room_server.h"
 #include "csp_paletea/shared_layer_undo_guard.h"
@@ -62,7 +63,6 @@ private:
     void updateControlVisibility();
     void refreshState();
     void refreshLayerList();
-    void syncNativeCspLayers();
     void syncCspThemeColors(bool force = false);
 
     // Route B: Direct Native CSP Multi-Layer Sync (zero adjustment layer, true Alpha!)
@@ -71,7 +71,7 @@ private:
         uintptr_t   nativePtr   = 0;
         uintptr_t   nativeCtrl  = 0;
         std::string nativeNameUtf8;
-        std::vector<uint8_t> lastSyncedRGBA;
+        SparseTileSurface    lastSyncedTiles; // Sparse 64x64 client baseline (0 bytes on blank tiles!)
         SharedLayerUndoGuard undoGuard;
         int  prevExtL = 0, prevExtT = 0, prevExtR = 0, prevExtB = 0;
         bool isFolder         = false;
@@ -83,7 +83,8 @@ private:
         uint8_t lastOpacity   = 255;
         uint8_t lastBlendMode = 0;
         uint64_t writeSeq = 0;
-        uint64_t localMetaPendingUntilTick = 0; // RTT guard: prevents stale room metadata from reverting local eyeball/opacity edits!
+        uint32_t pendingMetaOpId = 0;      // Deterministic clientOpId ack (replaces 1800ms RTT timer guess!)
+        uint64_t pendingMetaSentTick = 0;  // Only used as 8s safety fallback for legacy servers without clientOpId
     };
     struct DirectReadPayload {
         uint32_t roomLayerId = 0;
@@ -93,7 +94,6 @@ private:
         int      ux = 0, uy = 0, uw = 0, uh = 0;
         int      exL = 0, exT = 0, exR = 0, exB = 0;
         bool     fromPoll          = true;
-        bool     isPreviewUpload   = false;
         bool     isFastBbox        = false;
         bool     undoProtectActive = false;
         std::vector<uint8_t> rectRGBA;
@@ -121,8 +121,6 @@ private:
     void importExistingProjectLayersToRoom(uint16_t cw, uint16_t ch);
     void pumpNextInitialUpload();
     void uploadInitialNativeLayerPixels(uint32_t roomLayerId, uintptr_t nativePtr, uint16_t cw, uint16_t ch);
-    void startPacedBasePreviewBuild(uint32_t previewRoomLayerId, uint16_t cw, uint16_t ch);
-    void pumpNextBasePreviewSlice();
 
     // Host active CSP document & .clip base project helpers
     void refreshTargetDocList(bool forceSelectCurrent = false);
@@ -176,14 +174,16 @@ private:
     void cancelPendingAsyncConnect(bool waitForThread = false);
     void cancelBaseProjectUpload();
     void startManagedBaseProjectUpload(std::string fileName, std::vector<uint8_t> bytes);
+    void startDirectCommitObserver();
+    void stopDirectCommitObserver();
     void onDisconnect();
     void handleUnexpectedDisconnect();
     void pumpAutoReconnect();
     void handleReconnectResult(bool ok, const std::string& errMsg);
     void cancelAutoReconnect();
     void onCopyAddress();
-    void onTriggerSyncNow();
-    void onToggleAutoPull();
+    void onCycleHostAddress();
+    bool canCycleHostAddress() const;
     void onCycleDockMode();
     void applyCspDockPosition();
     void onPeerNewLayer();
@@ -218,8 +218,6 @@ private:
     int  setupTab_     = 0; // 0 = Create Room tab, 1 = Join Room tab
     int  sizePreset_   = 0; // 0 = 2000x2000, 1 = 1920x1080, 2 = 2480x3508
     int  dockMode_     = 1; // 0 = Floating, 1 = Docked Right inside CSP, 2 = Docked Bottom inside CSP
-    bool autoPullOn_   = false; // Default off so blank layers NEVER trigger CSP's "empty canvas" modal popup!
-    bool pendingRemotePull_ = false;
     HWND cspOwnerHwnd_ = nullptr;
 
     // Setup-state controls (shown when NOT connected)
@@ -277,8 +275,6 @@ private:
 
     // Connected-state controls (shown when IN a room)
     HWND btnCopyAddr_      = nullptr;
-    HWND btnSyncNow_       = nullptr;
-    HWND btnAutoPull_      = nullptr;
     HWND btnDockMode_      = nullptr;
     HWND btnLeave_         = nullptr;
     HWND btnToggleVis_     = nullptr;
@@ -324,13 +320,8 @@ private:
     bool     selectNextCreatedLayer_    = false;
     std::atomic<bool> canvasDirtyQueued_{false};
     std::vector<LayerMeta> cachedLayers_;
-    std::unordered_set<uintptr_t> knownNativeLayerPtrs_;
-    std::unordered_map<uintptr_t, uint32_t> nativePtrToRoomId_;
-    std::unordered_set<uint32_t>  syncedRoomLayerIds_;
-    int                           pendingRemoteLayersToCreateInCsp_ = 0;
-    bool                          initialNativeLayersSynced_ = false;
 
-    // Route B: Direct Native CSP Raster Layer Sync state
+    // Direct Native CSP Multi-Layer Sync state (sparse 64x64 tiles, zero adjustment layer!)
     bool                                              directRasterMode_ = false;
     std::atomic<uint64_t>                             directSessionGen_{0};
     std::mutex                                        directSyncMutex_;
@@ -343,7 +334,7 @@ private:
         bool      isFolder    = false;
         uint32_t  lastParentLayerId = 0;
         bool      wasOwnLayer = false;
-        std::vector<uint8_t> lastSyncedRGBA;
+        SparseTileSurface    lastSyncedTiles;
         SharedLayerUndoGuard undoGuard;
         int prevExtL = 0, prevExtT = 0, prevExtR = 0, prevExtB = 0;
     };
@@ -353,8 +344,7 @@ private:
     std::unordered_set<uint32_t>                      deferredRemoteWriteLayers_;
     std::unordered_set<uint32_t>                      locallyDeletedRoomLayers_;
     std::unordered_set<uint32_t>                      deferredUndoRestoreLayers_;
-    std::unordered_set<uint32_t>                      skipNativeRoomLayers_; // e.g. __BASE_PREVIEW__ (never create native CSP copy!)
-    std::unordered_set<uintptr_t>                     skippedInitialFolders_; // Pre-existing folders in huge projects not auto-imported
+    std::unordered_set<uint32_t>                      skipNativeRoomLayers_; // Uncreatable remote folders on CSP builds lacking folder token
     std::unordered_set<uintptr_t>                     pendingInitialPushPtrs_;
     uintptr_t                                         boundDocRootPtr_ = 0;
     uintptr_t                                         autoPaperLayerPtr_ = 0;
@@ -379,6 +369,8 @@ private:
     std::deque<PendingLocalNativeLayer>               pendingUserNativeLayers_;
     std::unordered_set<uintptr_t>                     pendingUserNativePtrs_;
     std::atomic<bool>                                 directPollInFlight_{false};
+    std::shared_ptr<std::atomic<bool>>                cspCommitQueued_    = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>>                cspKeyWakeupQueued_ = std::make_shared<std::atomic<bool>>(false);
     bool                                              initialDirectPushDone_    = false;
     bool                                              wasPenDownOnCanvas_       = false;
     bool                                              wasLButtonDownForDefer_   = false;
@@ -399,21 +391,6 @@ private:
     std::deque<std::pair<uint32_t, uintptr_t>>        initialUploadQueue_; // (roomLayerId, nativePtr) serialized 1-by-1
     std::atomic<bool>                                 initialUploadInFlight_{false};
 
-    // Paced background base-preview compositor for huge .clip projects (e.g. 5000x3541 x 88 layers -> <350MB RAM!)
-    struct PreviewSourceLayer {
-        uintptr_t ptr = 0;
-        uint8_t   opacity = 255;
-        BlendMode blendMode = BlendMode::Normal;
-        bool      clippingMask = false;
-    };
-    std::deque<PreviewSourceLayer>                    previewSourceQueue_;
-    uint32_t                                          previewRoomLayerId_ = 0;
-    uint16_t                                          previewW_ = 0;
-    uint16_t                                          previewH_ = 0;
-    std::vector<uint8_t>                              previewAccumRGBA_;
-    std::vector<uint8_t>                              previewBaseAlpha_;
-    std::atomic<bool>                                 previewBuildActive_{false};
-
     std::atomic<bool>                                 sendWorkerStop_{false};
     std::thread                                       sendWorkerThread_;
 
@@ -427,6 +404,10 @@ private:
     // Live UI status strings & seamless auto-reconnect state (for Tailscale / WAN drops)
     std::string roomAddressText_  = "127.0.0.1:27750";
     std::string roomNetBadgeText_ = "本机";
+    std::vector<LocalNetAddress> hostShareableIPs_;
+    size_t                       hostShareableIPIdx_ = 0;
+    uint16_t                     hostRoomPort_       = kDefaultPort;
+    RECT                         addrChipRect_{};
     std::string lastSyncText_     = "等待连接";
     std::string toastText_;
 

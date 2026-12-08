@@ -1,6 +1,7 @@
 #pragma once
 
 #include "csp_paletea/protocol.h"
+#include "csp_paletea/sparse_tile_surface.h"
 #include <cstdint>
 #include <vector>
 
@@ -42,6 +43,12 @@ public:
                           const std::vector<uint8_t>& prevBaselineRGBA,
                           const uint8_t* newRemoteRGBA);
 
+    // Sparse-tile overload (0 bytes for transparent tiles on 4000x4000+ canvases!)
+    void recordRemoteRect(uint16_t cw, uint16_t ch,
+                          uint16_t rx, uint16_t ry, uint16_t rw, uint16_t rh,
+                          const SparseTileSurface& prevBaselineTiles,
+                          const uint8_t* newRemoteRGBA);
+
     // Diffs a local CSP read rect (ux, uy, uw, uh) against lastSyncedRGBA, producing:
     //   - outDirtyToSend: tight sub-rects of genuine local changes to transmit to peers
     //   - outRestoreToCsp: tight sub-rects of remote-owned pixels collaterally wiped by CSP
@@ -53,6 +60,16 @@ public:
                                  bool undoProtectActive,
                                  std::vector<uint8_t>& rectRGBA,
                                  std::vector<uint8_t>& lastSyncedRGBA,
+                                 std::vector<RectPatch>& outDirtyToSend,
+                                 std::vector<RectPatch>& outRestoreToCsp);
+
+    // Sparse-tile overload (diff directly against sparse 64x64 tiles with ZERO full-canvas allocation!)
+    void diffAndProtectLocalRead(uint16_t cw, uint16_t ch,
+                                 int ux, int uy, int uw, int uh,
+                                 bool wasEmptyBaseline,
+                                 bool undoProtectActive,
+                                 std::vector<uint8_t>& rectRGBA,
+                                 SparseTileSurface& lastSyncedTiles,
                                  std::vector<RectPatch>& outDirtyToSend,
                                  std::vector<RectPatch>& outRestoreToCsp);
 

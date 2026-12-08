@@ -190,9 +190,7 @@ bool CanvasEngine::createLayer(const LayerMeta& meta) {
     if (layer.meta.parentLayerId == layer.meta.layerId) {
         layer.meta.parentLayerId = 0;
     }
-    if (!layer.meta.isFolder) {
-        layer.rgba.assign(static_cast<size_t>(width_) * height_ * 4, 0);
-    }
+    // Sparse 64x64 tiles: 0 bytes allocated until actual non-transparent pixels arrive!
     layers_.push_back(std::move(layer));
     return true;
 }
@@ -305,7 +303,7 @@ bool CanvasEngine::applyStrokeDabs(const StrokeDabsCmd& cmd, uint8_t actorUserId
                                    uint16_t* outW, uint16_t* outH) {
     if (!canEditLayer(cmd.layerId, actorUserId)) return false;
     Layer* layer = findLayer(cmd.layerId);
-    if (!layer || layer->meta.isFolder || layer->rgba.empty() || cmd.dabs.empty()) return false;
+    if (!layer || layer->meta.isFolder || width_ == 0 || height_ == 0 || cmd.dabs.empty()) return false;
 
     const uint8_t sr = static_cast<uint8_t>((cmd.colorRGBA >> 24) & 0xFF);
     const uint8_t sg = static_cast<uint8_t>((cmd.colorRGBA >> 16) & 0xFF);
@@ -332,32 +330,64 @@ bool CanvasEngine::applyStrokeDabs(const StrokeDabsCmd& cmd, uint8_t actorUserId
         const float rSq = r * r;
         const float innerR = r * hardness;
 
-        for (int py = y0; py <= y1; ++py) {
-            const float dy = (static_cast<float>(py) + 0.5f) - dab.y;
-            const float dySq = dy * dy;
-            uint8_t* rowPtr = layer->rgba.data() + (static_cast<size_t>(py) * width_) * 4;
-            for (int px = x0; px <= x1; ++px) {
-                const float dx = (static_cast<float>(px) + 0.5f) - dab.x;
-                const float distSq = dx * dx + dySq;
-                if (distSq > rSq) continue;
+        const int tx0 = x0 / SparseTileSurface::kTileDim;
+        const int ty0 = y0 / SparseTileSurface::kTileDim;
+        const int tx1 = x1 / SparseTileSurface::kTileDim;
+        const int ty1 = y1 / SparseTileSurface::kTileDim;
 
-                float falloff = 1.0f;
-                if (hardness < 0.99f) {
-                    const float dist = std::sqrt(distSq);
-                    if (dist > innerR) {
-                        const float t = (dist - innerR) / std::max(0.001f, r - innerR);
-                        falloff = std::clamp(1.0f - t, 0.0f, 1.0f);
-                        falloff = falloff * falloff * (3.0f - 2.0f * falloff); // smoothstep
+        for (int ty = ty0; ty <= ty1; ++ty) {
+            const int tileY0 = ty * SparseTileSurface::kTileDim;
+            const int cy0 = std::max(y0, tileY0);
+            const int cy1 = std::min(y1, tileY0 + SparseTileSurface::kTileDim - 1);
+            for (int tx = tx0; tx <= tx1; ++tx) {
+                const int tileX0 = tx * SparseTileSurface::kTileDim;
+                const int cx0 = std::max(x0, tileX0);
+                const int cx1 = std::min(x1, tileX0 + SparseTileSurface::kTileDim - 1);
+                const uint16_t utx = static_cast<uint16_t>(tx);
+                const uint16_t uty = static_cast<uint16_t>(ty);
+
+                uint8_t* tile = layer->pixels.findTileMutable(utx, uty);
+                if (cmd.toolMode == ToolMode::Eraser && !tile) {
+                    continue; // Erasing empty tile is a 0-cost no-op
+                }
+
+                bool touched = false;
+                for (int py = cy0; py <= cy1; ++py) {
+                    const float dy = (static_cast<float>(py) + 0.5f) - dab.y;
+                    const float dySq = dy * dy;
+                    const int ly = py - tileY0;
+                    for (int px = cx0; px <= cx1; ++px) {
+                        const float dx = (static_cast<float>(px) + 0.5f) - dab.x;
+                        const float distSq = dx * dx + dySq;
+                        if (distSq > rSq) continue;
+
+                        float falloff = 1.0f;
+                        if (hardness < 0.99f) {
+                            const float dist = std::sqrt(distSq);
+                            if (dist > innerR) {
+                                const float t = (dist - innerR) / std::max(0.001f, r - innerR);
+                                falloff = std::clamp(1.0f - t, 0.0f, 1.0f);
+                                falloff = falloff * falloff * (3.0f - 2.0f * falloff); // smoothstep
+                            }
+                        }
+                        const uint8_t a = clampU8(static_cast<int>(std::lround(baseAlpha * dabAlpha * falloff)));
+                        if (a == 0) continue;
+
+                        if (!tile) {
+                            tile = layer->pixels.getOrCreateTile(utx, uty);
+                        }
+                        const int lx = px - tileX0;
+                        uint8_t* dst = tile + (static_cast<size_t>(ly) * SparseTileSurface::kTileDim + lx) * 4u;
+                        if (cmd.toolMode == ToolMode::Eraser) {
+                            blendPixelErase(dst, a);
+                        } else {
+                            blendPixelNormal(dst, sr, sg, sb, a);
+                        }
+                        touched = true;
                     }
                 }
-                const uint8_t a = clampU8(static_cast<int>(std::lround(baseAlpha * dabAlpha * falloff)));
-                if (a == 0) continue;
-
-                uint8_t* dst = rowPtr + static_cast<size_t>(px) * 4;
-                if (cmd.toolMode == ToolMode::Eraser) {
-                    blendPixelErase(dst, a);
-                } else {
-                    blendPixelNormal(dst, sr, sg, sb, a);
+                if (touched && cmd.toolMode == ToolMode::Eraser) {
+                    layer->pixels.pruneTileIfEmpty(utx, uty);
                 }
             }
         }
@@ -379,7 +409,7 @@ bool CanvasEngine::applyStrokeDabs(const StrokeDabsCmd& cmd, uint8_t actorUserId
 bool CanvasEngine::applyTilePatch(const TilePatchCmd& cmd, uint8_t actorUserId, bool bypassPermission) {
     if (!bypassPermission && !canEditLayer(cmd.layerId, actorUserId)) return false;
     Layer* layer = findLayer(cmd.layerId);
-    if (!layer || layer->meta.isFolder || layer->rgba.empty()) return false;
+    if (!layer || layer->meta.isFolder) return false;
     if (cmd.w == 0 || cmd.h == 0) return false;
     if (static_cast<uint32_t>(cmd.x) + cmd.w > width_ ||
         static_cast<uint32_t>(cmd.y) + cmd.h > height_) {
@@ -392,37 +422,54 @@ bool CanvasEngine::applyTilePatch(const TilePatchCmd& cmd, uint8_t actorUserId, 
         return false;
     }
 
-    for (uint16_t row = 0; row < cmd.h; ++row) {
-        uint8_t* dst = layer->rgba.data() + (static_cast<size_t>(cmd.y + row) * width_ + cmd.x) * 4;
-        const uint8_t* src = decoded.data() + static_cast<size_t>(row) * cmd.w * 4;
-        std::memcpy(dst, src, static_cast<size_t>(cmd.w) * 4);
-    }
+    layer->pixels.writeRectRGBA(cmd.x, cmd.y, cmd.w, cmd.h, decoded.data());
     return true;
 }
 
 std::vector<TilePatchCmd> CanvasEngine::computeDirtyTiles(uint32_t layerId, const uint8_t* externalRGBA) const {
     std::vector<TilePatchCmd> patches;
     const Layer* layer = findLayer(layerId);
-    if (!layer || layer->meta.isFolder || layer->rgba.empty() || !externalRGBA) return patches;
+    if (!layer || layer->meta.isFolder || !externalRGBA) return patches;
 
-    for (uint16_t ty = 0; ty < height_; ty += kTileSize) {
+    for (uint16_t ty = 0; ty < height_; ty = static_cast<uint16_t>(ty + kTileSize)) {
         const uint16_t th = static_cast<uint16_t>(std::min<int>(kTileSize, height_ - ty));
-        for (uint16_t tx = 0; tx < width_; tx += kTileSize) {
+        const uint16_t tileY = static_cast<uint16_t>(ty / kTileSize);
+        for (uint16_t tx = 0; tx < width_; tx = static_cast<uint16_t>(tx + kTileSize)) {
             const uint16_t tw = static_cast<uint16_t>(std::min<int>(kTileSize, width_ - tx));
+            const uint16_t tileX = static_cast<uint16_t>(tx / kTileSize);
+            const uint8_t* prevTile = layer->pixels.findTile(tileX, tileY);
+
             int minC = tw, minR = th, maxC = -1, maxR = -1;
             for (uint16_t r = 0; r < th; ++r) {
                 const size_t off = (static_cast<size_t>(ty + r) * width_ + tx) * 4;
-                if (std::memcmp(layer->rgba.data() + off, externalRGBA + off, static_cast<size_t>(tw) * 4) == 0) {
-                    continue;
-                }
-                const uint32_t* oldRow = reinterpret_cast<const uint32_t*>(layer->rgba.data() + off);
-                const uint32_t* newRow = reinterpret_cast<const uint32_t*>(externalRGBA + off);
-                for (uint16_t c = 0; c < tw; ++c) {
-                    if (oldRow[c] != newRow[c]) {
-                        if (c < minC) minC = c;
-                        if (c > maxC) maxC = c;
-                        if (r < minR) minR = r;
-                        if (r > maxR) maxR = r;
+                const uint8_t* newRowBytes = externalRGBA + off;
+                if (!prevTile) {
+                    if (SparseTileSurface::isBufferAllZero(newRowBytes, static_cast<size_t>(tw) * 4)) {
+                        continue;
+                    }
+                    const uint32_t* newRow = reinterpret_cast<const uint32_t*>(newRowBytes);
+                    for (uint16_t c = 0; c < tw; ++c) {
+                        if (newRow[c] != 0u) {
+                            if (c < minC) minC = c;
+                            if (c > maxC) maxC = c;
+                            if (r < minR) minR = r;
+                            if (r > maxR) maxR = r;
+                        }
+                    }
+                } else {
+                    const uint8_t* oldRowBytes = prevTile + static_cast<size_t>(r) * SparseTileSurface::kTileDim * 4u;
+                    if (std::memcmp(oldRowBytes, newRowBytes, static_cast<size_t>(tw) * 4) == 0) {
+                        continue;
+                    }
+                    const uint32_t* oldRow = reinterpret_cast<const uint32_t*>(oldRowBytes);
+                    const uint32_t* newRow = reinterpret_cast<const uint32_t*>(newRowBytes);
+                    for (uint16_t c = 0; c < tw; ++c) {
+                        if (oldRow[c] != newRow[c]) {
+                            if (c < minC) minC = c;
+                            if (c > maxC) maxC = c;
+                            if (r < minR) minR = r;
+                            if (r > maxR) maxR = r;
+                        }
                     }
                 }
             }
@@ -453,22 +500,24 @@ std::vector<TilePatchCmd> CanvasEngine::computeDirtyTiles(uint32_t layerId, cons
 bool CanvasEngine::extractRegionRle(uint32_t layerId, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                                     std::vector<uint8_t>& outRle) const {
     const Layer* layer = findLayer(layerId);
-    if (!layer || layer->meta.isFolder || layer->rgba.empty() || w == 0 || h == 0) return false;
+    if (!layer || layer->meta.isFolder || w == 0 || h == 0) return false;
     if (static_cast<uint32_t>(x) + w > width_ || static_cast<uint32_t>(y) + h > height_) return false;
     std::vector<uint8_t> buf(static_cast<size_t>(w) * h * 4);
-    for (uint16_t r = 0; r < h; ++r) {
-        const size_t off = (static_cast<size_t>(y + r) * width_ + x) * 4;
-        std::memcpy(buf.data() + static_cast<size_t>(r) * w * 4, layer->rgba.data() + off, static_cast<size_t>(w) * 4);
-    }
+    layer->pixels.readRectRGBA(x, y, w, h, buf.data());
     outRle = rleEncodeRGBA(buf.data(), static_cast<size_t>(w) * h);
     return true;
 }
 
 bool CanvasEngine::setLayerPixelsRle(uint32_t layerId, const std::vector<uint8_t>& rle) {
     Layer* layer = findLayer(layerId);
-    if (!layer || layer->meta.isFolder || layer->rgba.empty()) return false;
+    if (!layer || layer->meta.isFolder) return false;
     const size_t expected = static_cast<size_t>(width_) * height_;
-    return rleDecodeRGBA(rle.data(), rle.size(), layer->rgba.data(), expected);
+    std::vector<uint8_t> decoded(expected * 4u);
+    if (!rleDecodeRGBA(rle.data(), rle.size(), decoded.data(), expected)) {
+        return false;
+    }
+    layer->pixels.writeFullRGBA(width_, height_, decoded.data());
+    return true;
 }
 
 void CanvasEngine::recordUndo(uint8_t userId, uint32_t layerId, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
@@ -531,7 +580,7 @@ void CanvasEngine::compositeToRGBA(std::vector<uint8_t>& outRGBA, bool whiteBack
 
     const Layer* clipBaseLayer = nullptr;
     for (const Layer& layer : layers_) {
-        if (layer.meta.isFolder || layer.rgba.empty()) continue;
+        if (layer.meta.isFolder) continue;
         // Respect ancestor folder visibility & opacity
         bool effVisible = layer.meta.visible;
         uint32_t effOpacity = layer.meta.opacity;
@@ -546,31 +595,57 @@ void CanvasEngine::compositeToRGBA(std::vector<uint8_t>& outRGBA, bool whiteBack
         if (!layer.meta.clippingMask) {
             clipBaseLayer = &layer;
         }
-        if (!effVisible || effOpacity == 0) continue;
+        if (!effVisible || effOpacity == 0 || layer.pixels.empty()) continue;
 
         const bool useClip = (layer.meta.clippingMask && clipBaseLayer != nullptr);
-        if (useClip && (!clipBaseLayer->meta.visible || clipBaseLayer->meta.opacity == 0)) {
-            continue; // Clipped to a hidden base layer -> completely invisible!
+        if (useClip && (!clipBaseLayer->meta.visible || clipBaseLayer->meta.opacity == 0 || clipBaseLayer->pixels.empty())) {
+            continue; // Clipped to a hidden/blank base layer -> completely invisible!
         }
 
         const uint8_t layerOp = static_cast<uint8_t>(std::min<uint32_t>(255u, effOpacity));
-        const uint8_t* src = layer.rgba.data();
-        const uint8_t* base = useClip ? clipBaseLayer->rgba.data() : nullptr;
         uint8_t* dst = outRGBA.data();
-        if (!useClip) {
-            for (size_t i = 0; i < pixelCount; ++i) {
-                compositeLayerPixel(dst + i * 4, src + i * 4, layerOp, layer.meta.blendMode);
-            }
-        } else {
-            const uint32_t baseOp = clipBaseLayer->meta.opacity;
-            for (size_t i = 0; i < pixelCount; ++i) {
-                const uint32_t baseA = (static_cast<uint32_t>(base[i * 4 + 3]) * baseOp + 127u) / 255u;
-                if (baseA == 0 || src[i * 4 + 3] == 0) continue;
-                uint8_t clippedPx[4] = {
-                    src[i * 4 + 0], src[i * 4 + 1], src[i * 4 + 2],
-                    static_cast<uint8_t>((static_cast<uint32_t>(src[i * 4 + 3]) * baseA + 127u) / 255u)
-                };
-                compositeLayerPixel(dst + i * 4, clippedPx, layerOp, layer.meta.blendMode);
+        const uint32_t baseOp = useClip ? clipBaseLayer->meta.opacity : 0u;
+
+        for (const auto& kv : layer.pixels.tiles()) {
+            if (kv.second.size() != SparseTileSurface::kTileBytes) continue;
+            const uint16_t utx = SparseTileSurface::keyTileX(kv.first);
+            const uint16_t uty = SparseTileSurface::keyTileY(kv.first);
+            const int tx0 = static_cast<int>(utx) * SparseTileSurface::kTileDim;
+            const int ty0 = static_cast<int>(uty) * SparseTileSurface::kTileDim;
+            if (tx0 >= width_ || ty0 >= height_) continue;
+            const int copyW = std::min<int>(SparseTileSurface::kTileDim, static_cast<int>(width_) - tx0);
+            const int copyH = std::min<int>(SparseTileSurface::kTileDim, static_cast<int>(height_) - ty0);
+            const uint8_t* srcTile = kv.second.data();
+
+            if (!useClip) {
+                for (int r = 0; r < copyH; ++r) {
+                    const uint8_t* srcRow = srcTile + static_cast<size_t>(r) * SparseTileSurface::kTileDim * 4u;
+                    uint8_t* dstRow = dst + (static_cast<size_t>(ty0 + r) * width_ + tx0) * 4u;
+                    for (int c = 0; c < copyW; ++c) {
+                        compositeLayerPixel(dstRow + static_cast<size_t>(c) * 4u,
+                                            srcRow + static_cast<size_t>(c) * 4u,
+                                            layerOp, layer.meta.blendMode);
+                    }
+                }
+            } else {
+                const uint8_t* baseTile = clipBaseLayer->pixels.findTile(utx, uty);
+                if (!baseTile) continue;
+                for (int r = 0; r < copyH; ++r) {
+                    const uint8_t* srcRow  = srcTile  + static_cast<size_t>(r) * SparseTileSurface::kTileDim * 4u;
+                    const uint8_t* baseRow = baseTile + static_cast<size_t>(r) * SparseTileSurface::kTileDim * 4u;
+                    uint8_t* dstRow = dst + (static_cast<size_t>(ty0 + r) * width_ + tx0) * 4u;
+                    for (int c = 0; c < copyW; ++c) {
+                        const uint8_t* sp = srcRow + static_cast<size_t>(c) * 4u;
+                        const uint8_t* bp = baseRow + static_cast<size_t>(c) * 4u;
+                        const uint32_t baseA = (static_cast<uint32_t>(bp[3]) * baseOp + 127u) / 255u;
+                        if (baseA == 0 || sp[3] == 0) continue;
+                        uint8_t clippedPx[4] = {
+                            sp[0], sp[1], sp[2],
+                            static_cast<uint8_t>((static_cast<uint32_t>(sp[3]) * baseA + 127u) / 255u)
+                        };
+                        compositeLayerPixel(dstRow + static_cast<size_t>(c) * 4u, clippedPx, layerOp, layer.meta.blendMode);
+                    }
+                }
             }
         }
     }
@@ -609,9 +684,32 @@ uint64_t CanvasEngine::computeStateHash() const {
         mix(&l.meta.allowOthersEdit, sizeof(l.meta.allowOthersEdit));
         mix(&l.meta.isFolder, sizeof(l.meta.isFolder));
         mix(&l.meta.parentLayerId, sizeof(l.meta.parentLayerId));
-        mix(l.rgba.data(), l.rgba.size());
+        std::vector<uint32_t> sortedKeys;
+        sortedKeys.reserve(l.pixels.tileCount());
+        for (const auto& kv : l.pixels.tiles()) {
+            if (kv.second.size() == SparseTileSurface::kTileBytes &&
+                !SparseTileSurface::isBufferAllZero(kv.second.data(), SparseTileSurface::kTileBytes)) {
+                sortedKeys.push_back(kv.first);
+            }
+        }
+        std::sort(sortedKeys.begin(), sortedKeys.end());
+        const uint32_t nTiles = static_cast<uint32_t>(sortedKeys.size());
+        mix(&nTiles, sizeof(nTiles));
+        for (uint32_t k : sortedKeys) {
+            mix(&k, sizeof(k));
+            const auto& buf = l.pixels.tiles().at(k);
+            mix(buf.data(), buf.size());
+        }
     }
     return h;
+}
+
+size_t CanvasEngine::totalPixelMemoryBytes() const {
+    size_t total = 0;
+    for (const Layer& l : layers_) {
+        total += l.pixels.memoryBytes();
+    }
+    return total;
 }
 
 bool CanvasEngine::writePngBytes(uint16_t w, uint16_t h, const uint8_t* rgba, std::vector<uint8_t>& outPng) {

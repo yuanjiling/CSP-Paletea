@@ -69,6 +69,10 @@ public:
     bool isRemoteServerRoom() const { return isRemoteServer_.load(); }
     bool wasClosedByHost() const { return closedByHost_.load(); }
     bool snapshotInProgress() const { return snapshotInProgress_.load(std::memory_order_acquire); }
+    bool welcomeHasProjectMeta() const { return welcomeHasProjectMeta_.load(std::memory_order_acquire); }
+    bool roomHasBaseProject() const { return roomHasBaseProject_.load(std::memory_order_acquire); }
+    uint32_t roomBaseProjectCrc32() const { return roomBaseProjectCrc32_.load(std::memory_order_acquire); }
+    std::string roomBaseProjectName() const;
     uint64_t hostToken() const { return hostToken_.load(); }
     uint32_t lastAppliedSeq() const { return lastSeq_.load(); }
     std::string roomName() const;
@@ -78,13 +82,16 @@ public:
     bool sendCreateLayer(const std::string& name, bool allowOthersEdit = true);
     bool sendCreateLayerFull(const LayerMeta& meta);
     bool sendUpdateLayer(const LayerMeta& meta);
+    uint32_t sendUpdateLayerTracked(LayerMeta meta);
     bool sendDeleteLayer(uint32_t layerId);
     bool sendReorderLayers(const std::vector<uint32_t>& orderedLayerIds);
+    uint32_t sendReorderLayersTracked(const std::vector<uint32_t>& orderedLayerIds);
     bool sendStrokeDabs(const StrokeDabsCmd& cmd);
     bool sendTilePatch(const TilePatchCmd& cmd);
     bool sendTilePatchWithBackpressure(const TilePatchCmd& cmd,
                                        const std::atomic<bool>& stopFlag,
-                                       uint32_t maxWaitMs = 5000);
+                                       uint32_t maxWaitMs = 5000,
+                                       bool lowPriority = false);
     bool sendUndo();
     bool sendRedo();
     bool sendCursorMove(uint32_t layerId, float x, float y, bool drawing);
@@ -106,7 +113,8 @@ public:
     std::vector<LayerDirtyRect> consumeRemoteDirtyRects();
     std::vector<LayerMeta> getLayerList() const;
     std::vector<PeerInfo>  getPeerList() const;
-    void getLastReorderInfo(uint64_t& outSeq, uint8_t& outSenderUid) const;
+    void getLastReorderInfo(uint64_t& outSeq, uint8_t& outSenderUid, uint32_t* outAckedOpId = nullptr) const;
+    uint32_t lastAckedMetaOpId(uint32_t layerId) const;
     uint64_t canvasStateHash() const;
     uint16_t canvasWidth() const;
     uint16_t canvasHeight() const;
@@ -119,6 +127,9 @@ private:
     bool sendFrame(const Frame& frame);
     bool sendFrameSync(const Frame& frame);
 
+    void promoteLowQueueForLayerLocked(uint32_t layerId);
+    void dropLowQueueForLayerLocked(uint32_t layerId);
+
     ClientCallbacks        callbacks_;
     std::atomic<bool>      connected_{false};
     std::atomic<bool>      connectCancel_{false};
@@ -126,20 +137,30 @@ private:
     std::atomic<bool>      isRemoteServer_{false};
     std::atomic<bool>      closedByHost_{false};
     std::atomic<bool>      snapshotInProgress_{false};
+    std::atomic<bool>      welcomeHasProjectMeta_{false};
+    std::atomic<bool>      roomHasBaseProject_{false};
+    std::atomic<uint32_t>  roomBaseProjectCrc32_{0};
     std::mutex             closeConfirmMutex_;
     std::condition_variable closeConfirmCv_;
     std::atomic<uint8_t>   localUserId_{0};
     std::atomic<uint8_t>   hostUserId_{0};
     std::atomic<uint64_t>  hostToken_{0};
     std::atomic<uint32_t>  lastSeq_{0};
+    std::atomic<uint32_t>  nextClientOpId_{1};
     std::atomic<uintptr_t> sock_{~uintptr_t(0)};
     std::mutex             sendMutex_;
     std::mutex             sendQueueMutex_;
     std::condition_variable sendQueueCv_;
     std::condition_variable sendSpaceCv_;
+    struct LowPriorityFrame {
+        uint32_t             layerId = 0;
+        std::vector<uint8_t> wire;
+    };
     std::deque<std::vector<uint8_t>> highSendQueue_;
-    size_t                 highSendQueuedBytes_ = 0;
-    size_t                 maxSendQueueBytes_   = 64 * 1024 * 1024;
+    size_t                           highSendQueuedBytes_ = 0;
+    std::deque<LowPriorityFrame>     lowSendQueue_;
+    size_t                           lowSendQueuedBytes_  = 0;
+    size_t                           maxSendQueueBytes_   = 64 * 1024 * 1024;
     uint32_t               clientCaps_          = kCurrentClientCaps;
     std::vector<uint8_t>   latestCursorWire_;
     bool                   hasLatestCursorWire_ = false;
@@ -157,12 +178,15 @@ private:
     mutable std::mutex     stateMutex_;
     std::string            roomName_;
     std::string            roomId_;
+    std::string            roomBaseProjectName_;
     CanvasEngine           canvas_;
     std::unordered_map<uint8_t, PeerInfo> peers_;
     std::unordered_map<uint32_t, std::vector<LayerDirtyRect>> pendingRemoteDirtyRects_;
     std::unordered_map<uint32_t, std::vector<RecentRemoteEdit>> recentRemoteEdits_;
     uint64_t               lastReorderSeq_       = 0;
     uint8_t                lastReorderSenderUid_ = 0;
+    uint32_t               lastAckedReorderOpId_ = 0;
+    std::unordered_map<uint32_t, uint32_t> lastAckedMetaOpIdByLayer_;
 
     // Incoming .clip base project file reassembly state
     std::string          rxProjectFileName_;

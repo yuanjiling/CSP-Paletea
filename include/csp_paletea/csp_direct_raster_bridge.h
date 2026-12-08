@@ -89,6 +89,14 @@ public:
     void initUndoSuppressor(void* submitUndoAddr);
     void runWithoutCspUndoOnMainThread(const std::function<void()>& fn, int* outIntercepted = nullptr);
 
+    // Event-driven CSP commit observer (read-only hook on SubmitUndo while connected to a room):
+    // Fires immediately AFTER CSP commits a stroke, liquify, fill, transform, or layer op (0ms wait!).
+    // Gracefully returns false if SubmitUndo wasn't located on this CSP build (timer fallback takes over).
+    bool startCommitObserver(std::function<void()> onCommit);
+    void stopCommitObserver();
+    bool isCommitObserverActive() const;
+    uint64_t commitCount() const;
+
     bool isReady() const {
         return servicesReady_.load() && cspPtrsReady_.load() && wrapperVtable_.load() != 0;
     }

@@ -33,6 +33,18 @@ struct CspThemeColors {
     COLORREF greenPillBd  = RGB(42, 118, 92);
 };
 
+struct NativeLayerLayoutOffsets {
+    uint32_t folderFlagsOffset   = 0x1BC; // +0x1BC on CSP <=5.0, +0x1C4 on CSP 5.2.1+
+    uint32_t parentPtrOffset     = 0x1C0; // +0x1C0 on CSP <=5.0, +0x1C8 on CSP 5.2.1+
+    uint32_t parentCtrlOffset    = 0x1C8; // +0x1C8 on CSP <=5.0, +0x1D0 on CSP 5.2.1+
+    uint32_t childrenBeginOffset = 0x1E0; // +0x1E0 on CSP <=5.0, +0x1E8 on CSP 5.2.1+
+    uint32_t childrenEndOffset   = 0x1E8; // +0x1E8 on CSP <=5.0, +0x1F0 on CSP 5.2.1+
+
+    uint32_t minLayerStructSize() const {
+        return childrenEndOffset + static_cast<uint32_t>(sizeof(uintptr_t));
+    }
+};
+
 struct NativeCspLayerInfo {
     uintptr_t    ptr              = 0;
     uintptr_t    ptrRef           = 0;
@@ -123,14 +135,19 @@ public:
                              std::function<bool()> createFolderViaCommand = nullptr,
                              uintptr_t selectLayerFuncAddr = 0);
 
+    // Dynamically learned LayerObject field offsets (auto-adapts to CSP 5.0 vs 5.2.1+ struct layout!)
+    void setLayerLayoutOffsets(const NativeLayerLayoutOffsets& offsets) { layoutOffsets_ = offsets; }
+    const NativeLayerLayoutOffsets& layerLayoutOffsets() const { return layoutOffsets_; }
+
 private:
     CspNativeBridge() = default;
 
-    static bool readLayerAt(uintptr_t layerObjPtr, uintptr_t layerRefPtr, NativeCspLayerInfo& out);
+    bool readLayerAt(uintptr_t layerObjPtr, uintptr_t layerRefPtr, NativeCspLayerInfo& out) const;
 
     bool        initialized_ = false;
     std::string cspVersion_;
     uintptr_t   moduleBase_  = 0;
+    NativeLayerLayoutOffsets layoutOffsets_{};
 
     // Resolved live addresses in CLIPStudioPaint.exe
     uintptr_t addrCanvasSizeBase_     = 0; // CSPInfo_CanvasSize

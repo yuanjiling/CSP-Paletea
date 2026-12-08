@@ -155,21 +155,13 @@ void runRealTriglavPixelSync(TriglavPlugInServer* pluginServer) {
     }
 
     auto& client = g_pluginWindow->client();
-    const bool inLiveMode = cspdp::CspLiveRenderLayer::instance().hasActiveCollabLayer();
-    uint32_t targetLayerId = 0;
-    if (inLiveMode) {
-        // In 60fps Live Render mode, F12 / "烤入选中层到CSP当前层" bakes the layer selected
-        // in our Collaborative Layer List directly into the user's current native CSP raster layer!
-        targetLayerId = g_pluginWindow->selectedBakeLayerId();
-    } else {
-        cspdp::NativeCspLayerInfo curNativeLayer;
-        uintptr_t curNativePtr = 0;
-        if (cspdp::CspNativeBridge::instance().isReady() &&
-            cspdp::CspNativeBridge::instance().getCurrentLayer(curNativeLayer)) {
-            curNativePtr = curNativeLayer.ptr;
-        }
-        targetLayerId = g_pluginWindow->resolveRoomLayerIdForNativePtr(curNativePtr);
+    cspdp::NativeCspLayerInfo curNativeLayer;
+    uintptr_t curNativePtr = 0;
+    if (cspdp::CspNativeBridge::instance().isReady() &&
+        cspdp::CspNativeBridge::instance().getCurrentLayer(curNativeLayer)) {
+        curNativePtr = curNativeLayer.ptr;
     }
+    uint32_t targetLayerId = g_pluginWindow->resolveRoomLayerIdForNativePtr(curNativePtr);
     if (targetLayerId == 0) return;
 
     const uint16_t roomW = client.canvasWidth();
@@ -209,19 +201,13 @@ void runRealTriglavPixelSync(TriglavPlugInServer* pluginServer) {
         std::vector<uint8_t> roomLayerRGBA;
         client.withCanvas([&](const cspdp::CanvasEngine& engine) {
             if (const cspdp::Layer* l = engine.findLayer(targetLayerId)) {
-                roomLayerRGBA = l->rgba;
+                l->pixels.readFullRGBA(roomW, roomH, roomLayerRGBA);
             }
         });
 
         bool needPushLocal  = false;
         bool needWriteToCsp = false;
-        if (inLiveMode) {
-            // Direct bake: write selected collaborative layer's RGBA straight into current CSP raster layer!
-            if (roomLayerRGBA.size() == localRGBA.size()) {
-                localRGBA = roomLayerRGBA;
-                needWriteToCsp = true;
-            }
-        } else {
+        {
             std::lock_guard<std::mutex> snapLock(g_syncSnapMutex);
             auto& prevSnap = g_lastSyncedRGBA[targetLayerId];
             if (prevSnap.size() != localRGBA.size()) {

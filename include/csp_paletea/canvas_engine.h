@@ -1,6 +1,7 @@
 #pragma once
 
 #include "csp_paletea/protocol.h"
+#include "csp_paletea/sparse_tile_surface.h"
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -9,8 +10,8 @@
 namespace cspdp {
 
 struct Layer {
-    LayerMeta            meta;
-    std::vector<uint8_t> rgba; // Straight-alpha RGBA8, size = width * height * 4
+    LayerMeta         meta;
+    SparseTileSurface pixels; // Sparse 64x64 straight-alpha RGBA8 tiles (0 bytes when blank!)
 };
 
 struct UndoEntry {
@@ -79,6 +80,9 @@ public:
 
     // Computes deterministic 64-bit FNV-1a checksum of all layers + metadata (for convergence tests)
     uint64_t computeStateHash() const;
+
+    // Total sparse pixel RAM currently allocated across all layers (bytes)
+    size_t totalPixelMemoryBytes() const;
 
     // Writes an RGBA buffer to a standard PNG file (zero external dependencies)
     static bool writePngFile(const std::string& path, uint16_t w, uint16_t h, const uint8_t* rgba);

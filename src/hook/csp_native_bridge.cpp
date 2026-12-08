@@ -294,14 +294,14 @@ bool CspNativeBridge::readThemeColors(CspThemeColors& out) const {
     return true;
 }
 
-bool CspNativeBridge::readLayerAt(uintptr_t ptr, uintptr_t ptrRef, NativeCspLayerInfo& out) {
-    if (!isPtrValid(ptr, 0x1F0)) return false;
+bool CspNativeBridge::readLayerAt(uintptr_t ptr, uintptr_t ptrRef, NativeCspLayerInfo& out) const {
+    if (!isPtrValid(ptr, layoutOffsets_.minLayerStructSize())) return false;
     out.ptr      = ptr;
     out.ptrRef   = ptrRef;
     out.selected = ((*reinterpret_cast<const uint8_t*>(ptr + 0x16C)) & 0x1) != 0;
     out.visible  = ((*reinterpret_cast<const uint8_t*>(ptr + 0x170)) & 0x1) != 0;
     out.locked      = ((*reinterpret_cast<const uint8_t*>(ptr + 0x174)) & 0x1) != 0;
-    const uint8_t grpFlags = *reinterpret_cast<const uint8_t*>(ptr + 0x1BC);
+    const uint8_t grpFlags = *reinterpret_cast<const uint8_t*>(ptr + layoutOffsets_.folderFlagsOffset);
     out.isGroup     = (grpFlags & 0x1) != 0;
     out.isGroupOpen = out.isGroup && ((grpFlags & 0x10) == 0);
     out.opacity     = *reinterpret_cast<const uint16_t*>(ptr + 0x1A0) & 0x1FFu;
@@ -320,7 +320,33 @@ bool CspNativeBridge::readLayerAt(uintptr_t ptr, uintptr_t ptrRef, NativeCspLaye
 
 bool CspNativeBridge::getCurrentLayer(NativeCspLayerInfo& outLayer) const {
     if (!addrLayerBase_ || !isPtrValid(addrLayerBase_)) return false;
-    uintptr_t p = *reinterpret_cast<const uintptr_t*>(addrLayerBase_);
+    const uintptr_t app = *reinterpret_cast<const uintptr_t*>(addrLayerBase_);
+    if (!app) return false;
+
+    // Primary path (matches CSP's own GetLayer ABI across CSP 2.x / 3.x / 4.x / 5.0 / 5.2.1+):
+    //   app -> +0x1D0 (active document) -> +0x100 -> +0xA0 -> +0x88 -> +0x18/+0x20 (current layer shared_ptr)
+    if (isPtrValid(app + 0x1D0)) {
+        uintptr_t p = *reinterpret_cast<const uintptr_t*>(app + 0x1D0);
+        if (p && isPtrValid(p + 0x100)) {
+            p = *reinterpret_cast<const uintptr_t*>(p + 0x100);
+            if (p && isPtrValid(p + 0xA0)) {
+                p = *reinterpret_cast<const uintptr_t*>(p + 0xA0);
+                if (p && isPtrValid(p + 0x88)) {
+                    p = *reinterpret_cast<const uintptr_t*>(p + 0x88);
+                    if (p && isPtrValid(p + 0x18, 2 * sizeof(uintptr_t))) {
+                        uintptr_t objPtr = *reinterpret_cast<const uintptr_t*>(p + 0x18);
+                        uintptr_t refPtr = *reinterpret_cast<const uintptr_t*>(p + 0x20);
+                        if (objPtr && readLayerAt(objPtr, refPtr, outLayer)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Legacy fallback chain
+    uintptr_t p = app;
     if (!isPtrValid(p + 0x290)) return false;
     p = *reinterpret_cast<const uintptr_t*>(p + 0x290);
     if (!isPtrValid(p + 0x20)) return false;
@@ -338,6 +364,40 @@ bool CspNativeBridge::getCurrentLayer(NativeCspLayerInfo& outLayer) const {
 
 uintptr_t CspNativeBridge::getCurrentDocumentRootPtr() const {
     if (!addrLayerBase_ || !isPtrValid(addrLayerBase_)) return 0;
+
+    // Primary path: walk up parent weak_ptr from the active layer to the hidden document root LayerObject.
+    // Works across CSP 2.x-5.2.1+ regardless of document-controller internal field shifts!
+    NativeCspLayerInfo cur{};
+    if (getCurrentLayer(cur) && cur.ptr) {
+        uintptr_t node = cur.ptr;
+        std::unordered_set<uintptr_t> visited;
+        for (int depth = 0; depth < 32 && node; ++depth) {
+            if (!visited.insert(node).second) break;
+            if (!isPtrValid(node, layoutOffsets_.minLayerStructSize())) break;
+            uintptr_t parPtr  = *reinterpret_cast<const uintptr_t*>(node + layoutOffsets_.parentPtrOffset);
+            uintptr_t parCtrl = *reinterpret_cast<const uintptr_t*>(node + layoutOffsets_.parentCtrlOffset);
+            bool hasLiveParent = false;
+            if (parPtr && parCtrl && isPtrValid(parCtrl + 8, 4) && isPtrValid(parPtr, layoutOffsets_.minLayerStructSize())) {
+                uint32_t strongCount = *reinterpret_cast<const uint32_t*>(parCtrl + 8);
+                if (strongCount > 0 && strongCount < 10000000u) {
+                    hasLiveParent = true;
+                }
+            }
+            if (!hasLiveParent) {
+                if (node != cur.ptr) {
+                    uintptr_t beg = *reinterpret_cast<const uintptr_t*>(node + layoutOffsets_.childrenBeginOffset);
+                    uintptr_t end = *reinterpret_cast<const uintptr_t*>(node + layoutOffsets_.childrenEndOffset);
+                    if (end > beg && isPtrValid(beg) && ((end - beg) >> 4) <= 1024) {
+                        return node;
+                    }
+                }
+                break;
+            }
+            node = parPtr;
+        }
+    }
+
+    // Legacy fallback chain
     uintptr_t p = *reinterpret_cast<const uintptr_t*>(addrLayerBase_);
     if (!isPtrValid(p + 0x290)) return 0;
     p = *reinterpret_cast<const uintptr_t*>(p + 0x290);
@@ -351,7 +411,7 @@ uintptr_t CspNativeBridge::getCurrentDocumentRootPtr() const {
     p = *reinterpret_cast<const uintptr_t*>(p);
     if (!isPtrValid(p + 0x20)) return 0;
     uintptr_t rootPtr = *reinterpret_cast<const uintptr_t*>(p + 0x20);
-    return isPtrValid(rootPtr, 0x1F0) ? rootPtr : 0;
+    return isPtrValid(rootPtr, layoutOffsets_.minLayerStructSize()) ? rootPtr : 0;
 }
 
 std::vector<NativeCspLayerInfo> CspNativeBridge::listRootLayers() const {
@@ -359,8 +419,8 @@ std::vector<NativeCspLayerInfo> CspNativeBridge::listRootLayers() const {
     uintptr_t rootPtr = getCurrentDocumentRootPtr();
     if (!rootPtr) return out;
 
-    uintptr_t begin = *reinterpret_cast<const uintptr_t*>(rootPtr + 0x1E0);
-    uintptr_t end   = *reinterpret_cast<const uintptr_t*>(rootPtr + 0x1E8);
+    uintptr_t begin = *reinterpret_cast<const uintptr_t*>(rootPtr + layoutOffsets_.childrenBeginOffset);
+    uintptr_t end   = *reinterpret_cast<const uintptr_t*>(rootPtr + layoutOffsets_.childrenEndOffset);
     if (end <= begin || !isPtrValid(begin)) return out;
 
     size_t count = static_cast<size_t>((end - begin) >> 4);
@@ -400,10 +460,10 @@ std::vector<NativeCspLayerInfo> CspNativeBridge::listAllLayersRecursive() const 
         const bool isGrp = node.isGroup;
         const uintptr_t nodePtr = node.ptr;
         out.push_back(std::move(node));
-        if (!isGrp || !isPtrValid(nodePtr, 0x1F0)) return;
+        if (!isGrp || !isPtrValid(nodePtr, layoutOffsets_.minLayerStructSize())) return;
 
-        uintptr_t begin = *reinterpret_cast<const uintptr_t*>(nodePtr + 0x1E0);
-        uintptr_t end   = *reinterpret_cast<const uintptr_t*>(nodePtr + 0x1E8);
+        uintptr_t begin = *reinterpret_cast<const uintptr_t*>(nodePtr + layoutOffsets_.childrenBeginOffset);
+        uintptr_t end   = *reinterpret_cast<const uintptr_t*>(nodePtr + layoutOffsets_.childrenEndOffset);
         if (end <= begin || !isPtrValid(begin)) return;
 
         size_t count = static_cast<size_t>((end - begin) >> 4);
@@ -969,10 +1029,10 @@ bool safeInvokeMoveOrderFunc(uintptr_t layerBaseAddr, uintptr_t moveFuncAddr,
     }
 }
 
-bool safeSetFolderOpenFlag(uintptr_t folderPtr, bool open) {
-    if (!CspNativeBridge::isPtrValid(folderPtr + 0x1BC, 1)) return false;
+bool safeSetFolderOpenFlag(uintptr_t folderPtr, uint32_t folderFlagsOffset, bool open) {
+    if (!CspNativeBridge::isPtrValid(folderPtr + folderFlagsOffset, 1)) return false;
     __try {
-        auto* pFlag = reinterpret_cast<uint8_t*>(folderPtr + 0x1BC);
+        auto* pFlag = reinterpret_cast<uint8_t*>(folderPtr + folderFlagsOffset);
         if (((*pFlag) & 0x01) == 0) return false; // Not a Layer Folder
         if (open) {
             *pFlag &= static_cast<uint8_t>(~0x10u);
@@ -1029,7 +1089,7 @@ bool CspNativeBridge::createNativeFolder() const {
 }
 
 bool CspNativeBridge::setNativeFolderOpen(uintptr_t folderPtr, bool open) const {
-    return safeSetFolderOpenFlag(folderPtr, open);
+    return safeSetFolderOpenFlag(folderPtr, layoutOffsets_.folderFlagsOffset, open);
 }
 
 bool CspNativeBridge::deleteNativeLayer() const {

@@ -139,6 +139,7 @@ struct LayerMeta {
     uint32_t    parentLayerId   = 0;     // 0 = root level; non-zero = room layerId of parent Layer Folder
     std::string name;
     std::string treePath;                // Optional deterministic CSP folder/layer path (e.g. "0:Folder/1:LineArt")
+    uint32_t    clientOpId      = 0;     // Optional per-client monotonic op ID echoed back for deterministic ack (not hashed)
 };
 
 struct Dab {
@@ -206,8 +207,8 @@ private:
     size_t         pos_  = 0;
 };
 
-// Fast RLE compression for RGBA32 pixel blocks (4-byte pixel runs)
-std::vector<uint8_t> rleEncodeRGBA(const uint8_t* rgba, size_t pixelCount);
+// Adaptive lossless compression for RGBA32 pixel blocks (legacy pixel RLE + Planar-Delta-LZ4 "PZ01")
+std::vector<uint8_t> rleEncodeRGBA(const uint8_t* rgba, size_t pixelCount, bool allowCompressed = true);
 bool rleDecodeRGBA(const uint8_t* rle, size_t rleSize, uint8_t* outRGBA, size_t expectedPixels);
 
 // Frame serialization (wire format: [4B magic][4B payloadSize][1B type][1B userId][4B seq][payload])
@@ -229,14 +230,19 @@ struct HelloExt {
 };
 
 struct WelcomeExt {
-    uint8_t     userId         = 0;
-    uint8_t     hostUserId     = 0;
-    uint16_t    width          = 0;
-    uint16_t    height         = 0;
+    uint8_t     userId                = 0;
+    uint8_t     hostUserId            = 0;
+    uint16_t    width                 = 0;
+    uint16_t    height                = 0;
     std::string roomName;
     std::string roomId;
-    uint64_t    hostToken      = 0;
-    bool        isRemoteServer = false;
+    uint64_t    hostToken             = 0;
+    bool        isRemoteServer        = false;
+    // Trailing base-project declaration (backward-compatible: old servers omit, new servers always emit)
+    bool        welcomeHasProjectMeta = false;
+    bool        hasBaseProject        = false;
+    std::string baseProjectFileName;
+    uint32_t    baseProjectCrc32      = 0;
 };
 
 // Payload encode/decode helpers
@@ -258,8 +264,9 @@ bool decodePeerJoined(const std::vector<uint8_t>& payload, PeerInfo& peer);
 std::vector<uint8_t> encodeLayerMeta(const LayerMeta& meta);
 bool decodeLayerMeta(const std::vector<uint8_t>& payload, LayerMeta& meta);
 
-std::vector<uint8_t> encodeLayerReorder(const std::vector<uint32_t>& orderedLayerIds);
-bool decodeLayerReorder(const std::vector<uint8_t>& payload, std::vector<uint32_t>& orderedLayerIds);
+std::vector<uint8_t> encodeLayerReorder(const std::vector<uint32_t>& orderedLayerIds, uint32_t clientOpId = 0);
+bool decodeLayerReorder(const std::vector<uint8_t>& payload, std::vector<uint32_t>& orderedLayerIds,
+                        uint32_t* outClientOpId = nullptr);
 
 std::vector<uint8_t> encodeStrokeDabs(const StrokeDabsCmd& cmd);
 bool decodeStrokeDabs(const std::vector<uint8_t>& payload, StrokeDabsCmd& cmd);

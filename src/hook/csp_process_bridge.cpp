@@ -1,4 +1,5 @@
 #include "csp_paletea/csp_process_bridge.h"
+#include "csp_paletea/csp_direct_raster_bridge.h"
 #include "csp_paletea/csp_live_render_layer.h"
 #include "csp_paletea/csp_native_bridge.h"
 
@@ -146,6 +147,8 @@ void CspProcessBridge::shutdown() {
     }
 
     iatGetPointerPenInfo_.uninstall();
+    setCommitWakeupCallback(nullptr);
+    CspDirectRasterBridge::instance().stopCommitObserver();
     CspLiveRenderLayer::instance().shutdown();
 
     if (cspKeyHook_) {
@@ -177,6 +180,20 @@ void CspProcessBridge::setPenCaptureCallback(std::function<void(const CapturedPe
 
 void CspProcessBridge::setTabToggleCallback(std::function<void()> cb) {
     onTabToggle_ = std::move(cb);
+}
+
+void CspProcessBridge::setCommitWakeupCallback(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(wakeupCbMutex_);
+    onCommitWakeup_ = std::move(cb);
+}
+
+void CspProcessBridge::fireCommitWakeup() {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lk(wakeupCbMutex_);
+        cb = onCommitWakeup_;
+    }
+    if (cb) cb();
 }
 
 bool CspProcessBridge::runOnCspMainThread(std::function<void()> task) {

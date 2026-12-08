@@ -28,11 +28,18 @@ if(WIN32)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(CSPPaleteaServer PRIVATE Threads::Threads)
-    set_target_properties(CSPPaleteaServer PROPERTIES OUTPUT_NAME "csp_paletea_server")
 endif()
 set_target_properties(CSPPaleteaServer PROPERTIES
+    OUTPUT_NAME "csp-paletea-drawpile-server"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
+if(WIN32)
+    add_custom_command(TARGET CSPPaleteaServer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/start-csp-paletea-drawpile-server.cmd"
+            "$<TARGET_FILE_DIR:CSPPaleteaServer>"
+    )
+endif()
 
 if(WIN32)
 # Resolve external CSP Smooth Color Adjustment dependency (env CSP_SMOOTH_COLOR_ROOT or local third_party fallback)
@@ -73,12 +80,16 @@ target_include_directories(csp_paletea_core PUBLIC
 )
 target_link_libraries(csp_paletea_core PUBLIC
     ws2_32
+    iphlpapi
     user32
 )
 
 # 2. CSP Plugin DLL (Loads into CSP PlugIn/PAINT/ and also used by standalone multi-client launcher)
 add_library(CSPPaleteaPlugin SHARED
     src/ui/plugin_ui.cpp
+    src/ui/plugin_ui_cursor.cpp
+    src/ui/plugin_ui_direct_sync.cpp
+    src/ui/plugin_ui_session.cpp
     src/plugin/csp_plugin_dll.cpp
     src/plugin/csp_plugin.def
 )

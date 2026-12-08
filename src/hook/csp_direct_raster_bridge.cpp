@@ -85,7 +85,15 @@ bool safeGetRgbIndices(const TriglavPlugInOffscreenService& svc, TriglavPlugInOf
     }
 }
 
-std::atomic<int> g_suppressUndoHits{0};
+std::atomic<int>      g_suppressUndoHits{0};
+std::atomic<bool>     g_suppressUndoActive{false};
+std::atomic<bool>     g_commitObserverActive{false};
+std::atomic<uint64_t> g_cspCommitCount{0};
+std::mutex            g_submitUndoHookMutex;
+InlineHook            g_submitUndoObserverHook;
+void*                 g_submitUndoTarget = nullptr;
+std::mutex            g_commitCbMutex;
+std::function<void()> g_commitObserverCb;
 
 void safeReleaseUndoCommand(CspDirectRasterBridge::SharedInfo* command) {
     if (!command) return;
@@ -116,6 +124,39 @@ int DetourSubmitUndoSuppress(void* /*controller*/, CspDirectRasterBridge::Shared
     g_suppressUndoHits.fetch_add(1, std::memory_order_relaxed);
     safeReleaseUndoCommand(command);
     return 1;
+}
+
+int DetourSubmitUndoUnified(void* controller, CspDirectRasterBridge::SharedInfo* command) {
+    if (g_suppressUndoActive.load(std::memory_order_acquire)) {
+        g_suppressUndoHits.fetch_add(1, std::memory_order_relaxed);
+        safeReleaseUndoCommand(command);
+        return 1;
+    }
+
+    int rc = 1;
+    using SubmitUndoFn = int(*)(void*, CspDirectRasterBridge::SharedInfo*);
+    {
+        std::lock_guard<std::mutex> lk(g_submitUndoHookMutex);
+        auto orig = reinterpret_cast<SubmitUndoFn>(g_submitUndoTarget);
+        if (orig) {
+            const bool wasInstalled = g_submitUndoObserverHook.isInstalled();
+            if (wasInstalled) g_submitUndoObserverHook.suspend();
+            rc = orig(controller, command);
+            if (wasInstalled && g_commitObserverActive.load(std::memory_order_acquire)) {
+                g_submitUndoObserverHook.resume();
+            }
+        }
+    }
+
+    // CSP has now committed the edit into its offscreen/layer state -> notify UI thread in 0ms!
+    g_cspCommitCount.fetch_add(1, std::memory_order_release);
+    std::function<void()> cbCopy;
+    {
+        std::lock_guard<std::mutex> lk(g_commitCbMutex);
+        cbCopy = g_commitObserverCb;
+    }
+    if (cbCopy) cbCopy();
+    return rc;
 }
 
 bool safeCheckWrapperDims(const TriglavPlugInOffscreenService& svc, TriglavPlugInOffscreenObject wrap, int expectedW, int expectedH) {
@@ -226,8 +267,53 @@ void CspDirectRasterBridge::initLayerNaming(MenuResizeLabelFn resizeLabel,
 void CspDirectRasterBridge::initUndoSuppressor(void* submitUndoAddr) {
     submitUndoAddr_ = submitUndoAddr;
     if (submitUndoAddr_) {
-        writeDirectLog("Teammate-Layer CSP Undo Suppressor READY!");
+        writeDirectLog("Teammate-Layer CSP Undo Suppressor & Event Commit Observer READY!");
     }
+}
+
+bool CspDirectRasterBridge::startCommitObserver(std::function<void()> onCommit) {
+    if (!submitUndoAddr_) return false;
+    {
+        std::lock_guard<std::mutex> cbLk(g_commitCbMutex);
+        g_commitObserverCb = std::move(onCommit);
+    }
+    std::lock_guard<std::mutex> lk(g_submitUndoHookMutex);
+    if (g_commitObserverActive.load(std::memory_order_acquire) && g_submitUndoObserverHook.isInstalled()) {
+        return true;
+    }
+    g_submitUndoTarget = submitUndoAddr_;
+    g_suppressUndoActive.store(false, std::memory_order_release);
+    if (!g_submitUndoObserverHook.install(submitUndoAddr_, reinterpret_cast<void*>(&DetourSubmitUndoUnified))) {
+        g_submitUndoTarget = nullptr;
+        std::lock_guard<std::mutex> cbLk(g_commitCbMutex);
+        g_commitObserverCb = nullptr;
+        return false;
+    }
+    g_commitObserverActive.store(true, std::memory_order_release);
+    writeDirectLog("Event-driven SubmitUndo Commit Observer ACTIVE (0ms post-commit sync)!");
+    return true;
+}
+
+void CspDirectRasterBridge::stopCommitObserver() {
+    g_commitObserverActive.store(false, std::memory_order_release);
+    g_suppressUndoActive.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> cbLk(g_commitCbMutex);
+        g_commitObserverCb = nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_submitUndoHookMutex);
+    if (g_submitUndoObserverHook.isInstalled()) {
+        g_submitUndoObserverHook.uninstall();
+    }
+    g_submitUndoTarget = nullptr;
+}
+
+bool CspDirectRasterBridge::isCommitObserverActive() const {
+    return g_commitObserverActive.load(std::memory_order_acquire);
+}
+
+uint64_t CspDirectRasterBridge::commitCount() const {
+    return g_cspCommitCount.load(std::memory_order_acquire);
 }
 
 void CspDirectRasterBridge::runWithoutCspUndoOnMainThread(const std::function<void()>& fn, int* outIntercepted) {
@@ -238,8 +324,24 @@ void CspDirectRasterBridge::runWithoutCspUndoOnMainThread(const std::function<vo
         return;
     }
 
-    InlineHook hook;
     g_suppressUndoHits.store(0, std::memory_order_relaxed);
+    // Fast path: when our persistent SubmitUndo observer is already active, suppress with a 1ns atomic flag
+    // (ZERO VirtualProtect / FlushInstructionCache churn during teammate layer operations!)
+    if (g_commitObserverActive.load(std::memory_order_acquire)) {
+        const bool prevSup = g_suppressUndoActive.exchange(true, std::memory_order_acq_rel);
+        struct FlagRestore {
+            bool prev;
+            ~FlagRestore() { g_suppressUndoActive.store(prev, std::memory_order_release); }
+        } restoreFlag{prevSup};
+
+        fn();
+
+        const int hits = g_suppressUndoHits.load(std::memory_order_relaxed);
+        if (outIntercepted) *outIntercepted = hits;
+        return;
+    }
+
+    InlineHook hook;
     const bool installed = hook.install(submitUndoAddr_, reinterpret_cast<void*>(&DetourSubmitUndoSuppress));
     struct ScopeRestore {
         InlineHook& h;
@@ -344,10 +446,11 @@ bool CspDirectRasterBridge::resolveLayerMaskOffscreen(uintptr_t layerObj, uint16
 
 bool CspDirectRasterBridge::isWritableRasterLayer(uintptr_t layerObj, uint16_t canvasW, uint16_t canvasH) {
     if (!isReady() || layerObj <= 0x10000000ULL) return false;
-    // Exclude adjustment layers (+0x10 bit 0) and folders (+0x1BC bit 0)
+    // Exclude adjustment layers (+0x10 bit 0) and folders (+0x1BC on <=5.0, +0x1C4 on 5.2.1+ bit 0)
+    const uint32_t folderOff = CspNativeBridge::instance().layerLayoutOffsets().folderFlagsOffset;
     __try {
         if ((*reinterpret_cast<const uint8_t*>(layerObj + 0x10) & 0x01) != 0) return false;
-        if ((*reinterpret_cast<const uint8_t*>(layerObj + 0x1BC) & 0x01) != 0) return false;
+        if ((*reinterpret_cast<const uint8_t*>(layerObj + folderOff) & 0x01) != 0) return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }

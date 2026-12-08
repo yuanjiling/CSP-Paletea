@@ -62,14 +62,20 @@ if errorlevel 1 exit /b 1
 echo [2/5] Building CSPPaleteaPlugin.dll...
 cl %CXXFLAGS% /c /Fo"%OBJ%\\" ^
     "%ROOT%src\ui\plugin_ui.cpp" ^
+    "%ROOT%src\ui\plugin_ui_cursor.cpp" ^
+    "%ROOT%src\ui\plugin_ui_direct_sync.cpp" ^
+    "%ROOT%src\ui\plugin_ui_session.cpp" ^
     "%ROOT%src\plugin\csp_plugin_dll.cpp"
 if errorlevel 1 exit /b 1
 
 link /nologo /DLL /DEF:"%ROOT%src\plugin\csp_plugin.def" /OUT:"%OUT%\CSPPaleteaPlugin.dll" ^
     "%OBJ%\plugin_ui.obj" ^
+    "%OBJ%\plugin_ui_cursor.obj" ^
+    "%OBJ%\plugin_ui_direct_sync.obj" ^
+    "%OBJ%\plugin_ui_session.obj" ^
     "%OBJ%\csp_plugin_dll.obj" ^
     "%OBJ%\csp_paletea_core.lib" ^
-    ws2_32.lib user32.lib gdi32.lib gdiplus.lib comdlg32.lib comctl32.lib shell32.lib ole32.lib
+    ws2_32.lib iphlpapi.lib user32.lib gdi32.lib gdiplus.lib comdlg32.lib comctl32.lib shell32.lib ole32.lib
 if errorlevel 1 exit /b 1
 
 echo [3/5] Building CSPPaleteaClient.exe...
@@ -78,8 +84,8 @@ cl %CXXFLAGS% /Fe"%OUT%\CSPPaleteaClient.exe" /Fo"%OBJ%\\" ^
     /link /SUBSYSTEM:WINDOWS user32.lib shell32.lib
 if errorlevel 1 exit /b 1
 
-echo [4/5] Building CSPPaleteaServer.exe...
-cl %CXXFLAGS% /Fe"%OUT%\CSPPaleteaServer.exe" /Fo"%OBJ%\\" ^
+echo [4/5] Building csp-paletea-drawpile-server.exe...
+cl %CXXFLAGS% /Fe"%OUT%\csp-paletea-drawpile-server.exe" /Fo"%OBJ%\\" ^
     "%ROOT%src\server\main_server.cpp" ^
     "%OBJ%\protocol.obj" ^
     "%OBJ%\canvas_engine.obj" ^
@@ -87,12 +93,14 @@ cl %CXXFLAGS% /Fe"%OUT%\CSPPaleteaServer.exe" /Fo"%OBJ%\\" ^
     "%OBJ%\multi_room_server.obj" ^
     ws2_32.lib
 if errorlevel 1 exit /b 1
+copy /Y "%ROOT%start-csp-paletea-drawpile-server.cmd" "%OUT%\" >nul
+if errorlevel 1 exit /b 1
 
 echo [5/5] Building csp_paletea_tests.exe...
 cl %CXXFLAGS% /Fe"%OUT%\csp_paletea_tests.exe" /Fo"%OBJ%\\" ^
     "%ROOT%tests\test_multi_peer.cpp" ^
     "%OBJ%\csp_paletea_core.lib" ^
-    ws2_32.lib user32.lib shell32.lib ole32.lib windowscodecs.lib
+    ws2_32.lib iphlpapi.lib user32.lib shell32.lib ole32.lib windowscodecs.lib
 if errorlevel 1 exit /b 1
 
 copy /Y "%ROOT%CSPPaleteaAddrTable.json" "%OUT%\CSPPaleteaAddrTable.json" >nul

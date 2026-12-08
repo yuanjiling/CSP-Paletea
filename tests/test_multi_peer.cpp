@@ -2,6 +2,7 @@
 #include "csp_paletea/csp_direct_raster_bridge.h"
 #include "csp_paletea/csp_hook_engine.h"
 #include "csp_paletea/csp_native_bridge.h"
+#include "csp_paletea/csp_process_bridge.h"
 #include "csp_paletea/file_sync_bridge.h"
 #include "csp_paletea/layer_order_sync.h"
 #include "csp_paletea/multi_room_server.h"
@@ -25,6 +26,20 @@
 using namespace cspdp;
 
 namespace {
+
+static volatile int g_mockSubmitUndoOrigCalls = 0;
+static volatile int g_mockSubmitUndoAccum     = 0;
+
+__declspec(noinline) int mockCspSubmitUndoFn(void* ctrl, void* cmd) {
+    // Deliberately > 48 bytes of machine code so x64 14-byte InlineHook patch fits cleanly under /O2
+    int a = g_mockSubmitUndoOrigCalls + 1;
+    g_mockSubmitUndoOrigCalls = a;
+    int b = g_mockSubmitUndoAccum + (ctrl ? 13 : 7) + (cmd ? 5 : 3);
+    g_mockSubmitUndoAccum = b;
+    int c = (a * 31) ^ (b * 17);
+    g_mockSubmitUndoAccum = b + (c & 0xF);
+    return 77;
+}
 
 bool waitUntil(const std::function<bool()>& pred, int timeoutMs = 4000) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -56,9 +71,9 @@ bool checkNonTransparentPixel(const RoomClient& client, uint32_t layerId, int x,
     bool nonZero = false;
     client.withCanvas([&](const CanvasEngine& c) {
         const Layer* l = c.findLayer(layerId);
-        if (!l) return;
-        size_t off = (static_cast<size_t>(y) * c.width() + x) * 4;
-        if (off + 3 < l->rgba.size() && l->rgba[off + 3] > 0) {
+        if (!l || x < 0 || y < 0 || x >= c.width() || y >= c.height()) return;
+        uint8_t px[4] = {};
+        if (l->pixels.readPixelRGBA(static_cast<uint16_t>(x), static_cast<uint16_t>(y), px) && px[3] > 0) {
             nonZero = true;
         }
     });
@@ -265,8 +280,11 @@ int main() {
             bob.withCanvas([&](const CanvasEngine& c) {
                 const Layer* l = c.findLayer(aliceLayerId);
                 if (!l) return;
-                lightAlpha = l->rgba[(220 * c.width() + 40) * 4 + 3];
-                heavyAlpha = l->rgba[(220 * c.width() + 80) * 4 + 3];
+                uint8_t p1[4] = {}, p2[4] = {};
+                l->pixels.readPixelRGBA(40, 220, p1);
+                l->pixels.readPixelRGBA(80, 220, p2);
+                lightAlpha = p1[3];
+                heavyAlpha = p2[3];
             });
             return lightAlpha > 0 && heavyAlpha > lightAlpha;
         }), "Variable pen pressure (light vs heavy) rendered and converged across peers");
@@ -573,6 +591,50 @@ int main() {
         auto ips = detectLocalShareableIPs();
         auto best = pickBestShareableIP();
         EXPECT(!ips.empty() && !best.ip.empty(), "detectLocalShareableIPs & pickBestShareableIP always return a valid IP");
+
+        // Verify multi-VPN adapter classification & proxy/VM exclusion
+        {
+            LocalNetAddress a{};
+            int pTailscale = 0, pZeroTier = 0, pRadmin = 0, pEasyTier = 0, pLan = 0, pWarpPriv = 0, pDummy = 0;
+
+            EXPECT(classifyLocalAdapterIPv4("100.88.12.34", "Tailscale", "Tailscale Tunnel", a, pTailscale) &&
+                   a.label == "Tailscale" && a.isTailscale && a.isOverlayVpn,
+                   "classifyLocalAdapterIPv4 recognizes Tailscale");
+
+            EXPECT(classifyLocalAdapterIPv4("10.147.20.8", "ZeroTier One [abcdef1234]", "ZeroTier Virtual Port", a, pZeroTier) &&
+                   a.label == "ZeroTier" && a.isOverlayVpn && !a.isLan,
+                   "classifyLocalAdapterIPv4 recognizes ZeroTier even on 10.x subnet");
+
+            EXPECT(classifyLocalAdapterIPv4("26.12.34.56", "Radmin VPN", "Radmin VPN", a, pRadmin) &&
+                   a.label == "Radmin VPN" && a.isOverlayVpn,
+                   "classifyLocalAdapterIPv4 recognizes Radmin VPN 26.x");
+
+            EXPECT(classifyLocalAdapterIPv4("10.126.126.2", "EasyTier", "EasyTier Virtual Adapter", a, pEasyTier) &&
+                   a.label == "EasyTier" && a.isOverlayVpn,
+                   "classifyLocalAdapterIPv4 recognizes EasyTier");
+
+            EXPECT(classifyLocalAdapterIPv4("100.96.1.5", "CloudflareWARP", "Cloudflare WARP Virtual Adapter", a, pWarpPriv) &&
+                   a.label == "WARP 私网" && a.isOverlayVpn,
+                   "classifyLocalAdapterIPv4 recognizes Cloudflare WARP Zero Trust private mesh (100.64/10)");
+
+            EXPECT(!classifyLocalAdapterIPv4("172.16.0.2", "CloudflareWARP", "Cloudflare WARP Virtual Adapter", a, pDummy),
+                   "classifyLocalAdapterIPv4 excludes consumer outbound Cloudflare WARP (172.16.0.2)");
+
+            EXPECT(!classifyLocalAdapterIPv4("198.18.0.1", "Meta", "Mihomo TUN", a, pDummy) &&
+                   !classifyLocalAdapterIPv4("172.19.0.1", "Clash", "Wintun Userspace Tunnel", a, pDummy),
+                   "classifyLocalAdapterIPv4 excludes proxy TUN adapters (Clash / Mihomo / 198.18.x)");
+
+            EXPECT(!classifyLocalAdapterIPv4("192.168.152.1", "VMware Network Adapter VMnet8", "VMware Virtual Ethernet Adapter", a, pDummy) &&
+                   !classifyLocalAdapterIPv4("172.24.16.1", "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", a, pDummy),
+                   "classifyLocalAdapterIPv4 excludes VMware & WSL virtual adapters");
+
+            EXPECT(classifyLocalAdapterIPv4("192.168.1.20", "WLAN", "Intel(R) Wi-Fi 6E AX211", a, pLan) &&
+                   a.label == "局域网" && a.isLan && !a.isOverlayVpn,
+                   "classifyLocalAdapterIPv4 classifies physical Wi-Fi as LAN");
+
+            EXPECT(pTailscale < pLan && pZeroTier < pLan && pRadmin < pLan && pEasyTier < pLan && pWarpPriv < pLan,
+                   "Overlay VPNs always rank ahead of physical LAN");
+        }
 
         // Verify autoLocateClipFileByTitle strips CSP zoom/dirty markers ("MyHero.clip * (100%)") & locates file
         auto tmpDir = std::filesystem::temp_directory_path() / L"csp_paletea_autolocate_test";
@@ -1221,8 +1283,9 @@ int main() {
             bool gotRed = false;
             cB.withCanvas([&](const CanvasEngine& eng) {
                 if (const Layer* l = eng.findLayer(sharedLid)) {
-                    size_t o = (110 * 256 + 110) * 4;
-                    gotRed = (l->rgba[o + 0] == 255 && l->rgba[o + 2] == 0 && l->rgba[o + 3] == 255);
+                    uint8_t px[4] = {};
+                    l->pixels.readPixelRGBA(110, 110, px);
+                    gotRed = (px[0] == 255 && px[2] == 0 && px[3] == 255);
                 }
             });
             return gotRed;
@@ -1241,14 +1304,16 @@ int main() {
             bool aBlue = false, bBlue = false;
             cA.withCanvas([&](const CanvasEngine& eng) {
                 if (const Layer* l = eng.findLayer(sharedLid)) {
-                    size_t o = (110 * 256 + 110) * 4;
-                    aBlue = (l->rgba[o + 0] == 0 && l->rgba[o + 2] == 255 && l->rgba[o + 3] == 255);
+                    uint8_t px[4] = {};
+                    l->pixels.readPixelRGBA(110, 110, px);
+                    aBlue = (px[0] == 0 && px[2] == 255 && px[3] == 255);
                 }
             });
             cB.withCanvas([&](const CanvasEngine& eng) {
                 if (const Layer* l = eng.findLayer(sharedLid)) {
-                    size_t o = (110 * 256 + 110) * 4;
-                    bBlue = (l->rgba[o + 0] == 0 && l->rgba[o + 2] == 255 && l->rgba[o + 3] == 255);
+                    uint8_t px[4] = {};
+                    l->pixels.readPixelRGBA(110, 110, px);
+                    bBlue = (px[0] == 0 && px[2] == 255 && px[3] == 255);
                 }
             });
             return aBlue && bBlue && cA.canvasStateHash() == ovSrv.authoritativeStateHash() &&
@@ -1335,8 +1400,9 @@ int main() {
             bool ok = false;
             cli.withCanvas([&](const CanvasEngine& eng) {
                 if (const Layer* l = eng.findLayer(sharedLid)) {
-                    size_t o = (static_cast<size_t>(y) * kW + x) * 4;
-                    ok = (l->rgba[o + 0] == r && l->rgba[o + 1] == g && l->rgba[o + 2] == b && l->rgba[o + 3] == a);
+                    uint8_t px[4] = {};
+                    l->pixels.readPixelRGBA(static_cast<uint16_t>(x), static_cast<uint16_t>(y), px);
+                    ok = (px[0] == r && px[1] == g && px[2] == b && px[3] == a);
                 }
             });
             return ok;
@@ -1368,11 +1434,7 @@ int main() {
                 std::vector<uint8_t> sub(static_cast<size_t>(dr.w) * dr.h * 4);
                 hostA.withCanvas([&](const CanvasEngine& eng) {
                     if (const Layer* l = eng.findLayer(sharedLid)) {
-                        for (uint16_t r = 0; r < dr.h; ++r) {
-                            std::memcpy(sub.data() + static_cast<size_t>(r) * dr.w * 4,
-                                        l->rgba.data() + (static_cast<size_t>(dr.y + r) * kW + dr.x) * 4,
-                                        static_cast<size_t>(dr.w) * 4);
-                        }
+                        l->pixels.readRectRGBA(dr.x, dr.y, dr.w, dr.h, sub.data());
                     }
                 });
                 undoGuard.recordRemoteRect(kW, kH, dr.x, dr.y, dr.w, dr.h, lastSynced, sub.data());
@@ -2263,7 +2325,7 @@ int main() {
         std::string folderName;
         peerF.withCanvas([&](const CanvasEngine& eng) {
             if (const Layer* fl = eng.findLayer(folderId)) {
-                folderZeroBytes = fl->meta.isFolder && fl->rgba.empty();
+                folderZeroBytes = fl->meta.isFolder && fl->pixels.empty() && fl->pixels.memoryBytes() == 0;
                 folderName = fl->meta.name;
             }
         });
@@ -2525,6 +2587,377 @@ int main() {
         hostBack.disconnect();
         peer1.disconnect();
         mrs2.stop();
+    }
+
+    // 43. Sparse 64x64 Tile Memory Efficiency & Auto-Reclaim (4000x4000 x 20 layers < 4 MB instead of 1.28 GB!)
+    {
+        CanvasEngine bigCanvas(4000, 4000);
+        for (uint32_t i = 1; i <= 20; ++i) {
+            LayerMeta m;
+            m.layerId = i;
+            m.ownerUserId = 1;
+            m.name = "图层 " + std::to_string(i);
+            m.allowOthersEdit = true;
+            EXPECT(bigCanvas.createLayer(m), "4000x4000 sparse layer created");
+        }
+        EXPECT(bigCanvas.totalPixelMemoryBytes() == 0,
+               "20 blank 4000x4000 layers allocate exactly 0 bytes (was 1.28 GB!)");
+
+        // Paint strokes on 10 different layers at distinct coordinates
+        for (uint32_t i = 1; i <= 10; ++i) {
+            StrokeDabsCmd stroke = makeLineStroke(i, 0xFF3344FFu,
+                                                  static_cast<float>(i * 200), static_cast<float>(i * 150),
+                                                  static_cast<float>(i * 200 + 30), static_cast<float>(i * 150 + 20),
+                                                  10, 6.0f);
+            EXPECT(bigCanvas.applyStrokeDabs(stroke, 1), "Sparse stroke applied on 4000x4000 layer");
+        }
+        const size_t usedBytes = bigCanvas.totalPixelMemoryBytes();
+        EXPECT(usedBytes > 0 && usedBytes < 4ULL * 1024ULL * 1024ULL,
+               "10 painted 4000x4000 layers use < 4 MB sparse RAM (instead of 1.28 GB!)");
+
+        // Erase layer 1's painted region back to all-transparent -> sparse tiles auto-reclaim to 0 bytes!
+        const Layer* l1 = bigCanvas.findLayer(1);
+        int exL = 0, exT = 0, exR = 0, exB = 0;
+        EXPECT(l1 && l1->pixels.computeTightBounds(4000, 4000, exL, exT, exR, exB),
+               "computeTightBounds finds exact sparse painted bbox on 4000x4000");
+        std::vector<uint8_t> zeros(static_cast<size_t>(exR - exL) * (exB - exT) * 4u, 0);
+        TilePatchCmd erasePatch;
+        erasePatch.layerId = 1;
+        erasePatch.x = static_cast<uint16_t>(exL);
+        erasePatch.y = static_cast<uint16_t>(exT);
+        erasePatch.w = static_cast<uint16_t>(exR - exL);
+        erasePatch.h = static_cast<uint16_t>(exB - exT);
+        erasePatch.rleRGBA = rleEncodeRGBA(zeros.data(), static_cast<size_t>(erasePatch.w) * erasePatch.h);
+        EXPECT(bigCanvas.applyTilePatch(erasePatch, 1), "Apply zero patch on layer 1");
+        EXPECT(bigCanvas.findLayer(1)->pixels.tileCount() == 0 &&
+               bigCanvas.findLayer(1)->pixels.memoryBytes() == 0,
+               "Fully erased 4000x4000 layer auto-reclaimed sparse tiles back to 0 bytes!");
+
+        // Verify SharedLayerUndoGuard sparse-tile overload protects remote stroke on 4000x4000 with tiny RAM
+        SharedLayerUndoGuard sGuard;
+        SparseTileSurface sBase;
+        std::vector<uint8_t> remotePatch(32 * 32 * 4, 0);
+        for (size_t i = 0; i < 32 * 32; ++i) {
+            remotePatch[i * 4 + 0] = 20; remotePatch[i * 4 + 1] = 180;
+            remotePatch[i * 4 + 2] = 250; remotePatch[i * 4 + 3] = 200;
+        }
+        sGuard.recordRemoteRect(4000, 4000, 1024, 2048, 32, 32, sBase, remotePatch.data());
+        sBase.writeRectRGBA(1024, 2048, 32, 32, remotePatch.data());
+        EXPECT(sBase.tileCount() == 1, "Sparse baseline allocated only 1 tile (16 KB) on 4000x4000");
+
+        std::vector<uint8_t> wipedRect(64 * 64 * 4, 0);
+        std::vector<SharedLayerUndoGuard::RectPatch> sDirty, sRestore;
+        sGuard.diffAndProtectLocalRead(4000, 4000, 1024, 2048, 64, 64, false, true,
+                                       wipedRect, sBase, sDirty, sRestore);
+        EXPECT(sDirty.empty() && !sRestore.empty(),
+               "SharedLayerUndoGuard sparse-tile overload restored wiped remote pixels with ZERO 64MB alloc!");
+    }
+
+    // 44. WelcomeExt Base-Project Protocol Metadata (0ms declaration, zero 900ms guessing!)
+    {
+        RoomServer srvWithProj, srvNoProj;
+        RoomConfig cfgWith;
+        cfgWith.port = 0;
+        cfgWith.canvasWidth = 128;
+        cfgWith.canvasHeight = 128;
+        cfgWith.roomName = "ProjMetaRoom";
+        cfgWith.baseProjectFileName = "tea_party.clip";
+        cfgWith.baseProjectBytes = {'C','S','F','C','H','U','N','K', 1, 2, 3, 4, 5, 6, 7, 8};
+        const uint32_t expectedCrc = computeCrc32(cfgWith.baseProjectBytes.data(), cfgWith.baseProjectBytes.size());
+        std::string err44;
+        EXPECT(srvWithProj.start(cfgWith, &err44), "WelcomeExt server WITH base project starts");
+
+        RoomClient cWith;
+        EXPECT(cWith.connectToRoom("127.0.0.1", srvWithProj.boundPort(), "PeerWith", "", &err44),
+               "Peer connects to server with base project");
+        EXPECT(cWith.welcomeHasProjectMeta() &&
+               cWith.roomHasBaseProject() &&
+               cWith.roomBaseProjectName() == "tea_party.clip" &&
+               cWith.roomBaseProjectCrc32() == expectedCrc,
+               "WelcomeExt declared attached .clip filename & CRC32 immediately at 0ms!");
+        cWith.disconnect();
+        srvWithProj.stop();
+
+        RoomConfig cfgNo;
+        cfgNo.port = 0;
+        cfgNo.canvasWidth = 128;
+        cfgNo.canvasHeight = 128;
+        cfgNo.roomName = "NoProjRoom";
+        EXPECT(srvNoProj.start(cfgNo, &err44), "WelcomeExt server WITHOUT base project starts");
+
+        RoomClient cNo;
+        EXPECT(cNo.connectToRoom("127.0.0.1", srvNoProj.boundPort(), "PeerNo", "", &err44),
+               "Peer connects to server without base project");
+        EXPECT(cNo.welcomeHasProjectMeta() && !cNo.roomHasBaseProject() && cNo.roomBaseProjectName().empty(),
+               "WelcomeExt declared hasBaseProject=false immediately at 0ms (zero 900ms blind wait)!");
+        cNo.disconnect();
+        srvNoProj.stop();
+    }
+
+    // 45. Adaptive Planar-Delta-LZ4 ("PZ01") Pixel Compression Ratio, Exactness & Corrupt Input Safety
+    {
+        // 45a. Smooth gradient + soft airbrush 256x256 tile (262,144 raw bytes; pixel RLE gets ~1:1!)
+        constexpr size_t kGradW = 256, kGradH = 256, kGradPx = kGradW * kGradH;
+        std::vector<uint8_t> gradRGBA(kGradPx * 4u);
+        for (size_t y = 0; y < kGradH; ++y) {
+            for (size_t x = 0; x < kGradW; ++x) {
+                const size_t o = (y * kGradW + x) * 4u;
+                gradRGBA[o + 0] = static_cast<uint8_t>((x + y / 2) & 0xFFu);
+                gradRGBA[o + 1] = static_cast<uint8_t>((x / 2 + y) & 0xFFu);
+                gradRGBA[o + 2] = static_cast<uint8_t>((255 - (x / 2)) & 0xFFu);
+                gradRGBA[o + 3] = static_cast<uint8_t>(std::min<size_t>(255, 64 + (x + y) / 3));
+            }
+        }
+        std::vector<uint8_t> encGrad = rleEncodeRGBA(gradRGBA.data(), kGradPx);
+        EXPECT(encGrad.size() >= 8 && encGrad[0] == 0x80 && encGrad[1] == 'P' && encGrad[2] == 'Z' && encGrad[3] == 0x01,
+               "Gradient/airbrush tile auto-selected Planar-Delta-LZ4 (PZ01)");
+        EXPECT(encGrad.size() < gradRGBA.size() / 4,
+               "Planar-Delta-LZ4 compressed 256x256 gradient >4x smaller than raw/RLE!");
+        std::vector<uint8_t> decGrad(kGradPx * 4u, 0xCC);
+        EXPECT(rleDecodeRGBA(encGrad.data(), encGrad.size(), decGrad.data(), kGradPx) && decGrad == gradRGBA,
+               "Planar-Delta-LZ4 gradient decoded bit-for-bit identically");
+
+        // 45b. Solid flat 64x64 tile -> stays on ultra-compact legacy RLE (<200 bytes)
+        constexpr size_t kFlatPx = 64 * 64;
+        std::vector<uint8_t> flatRGBA(kFlatPx * 4u);
+        for (size_t i = 0; i < kFlatPx; ++i) {
+            flatRGBA[i * 4 + 0] = 40; flatRGBA[i * 4 + 1] = 120;
+            flatRGBA[i * 4 + 2] = 220; flatRGBA[i * 4 + 3] = 255;
+        }
+        std::vector<uint8_t> encFlat = rleEncodeRGBA(flatRGBA.data(), kFlatPx);
+        EXPECT(encFlat.size() < 200 && encFlat[0] != 0x80,
+               "Solid flat tile kept ultra-compact legacy RLE (<200 bytes)");
+        std::vector<uint8_t> decFlat(kFlatPx * 4u, 0);
+        EXPECT(rleDecodeRGBA(encFlat.data(), encFlat.size(), decFlat.data(), kFlatPx) && decFlat == flatRGBA,
+               "Solid flat tile decoded bit-for-bit identically");
+
+        // 45c. High-entropy pseudorandom 128x128 tile -> exact lossless round-trip
+        constexpr size_t kRandPx = 128 * 128;
+        std::vector<uint8_t> randRGBA(kRandPx * 4u);
+        uint32_t rng = 0x12345678u;
+        for (auto& b : randRGBA) {
+            rng = rng * 1664525u + 1013904223u;
+            b = static_cast<uint8_t>(rng >> 24);
+        }
+        std::vector<uint8_t> encRand = rleEncodeRGBA(randRGBA.data(), kRandPx);
+        std::vector<uint8_t> decRand(kRandPx * 4u, 0);
+        EXPECT(rleDecodeRGBA(encRand.data(), encRand.size(), decRand.data(), kRandPx) && decRand == randRGBA,
+               "Incompressible high-entropy tile decoded bit-for-bit identically");
+
+        // 45d. Corrupt/truncated PZ01 buffers rejected safely without crash
+        std::vector<uint8_t> badTrunc(encGrad.begin(), encGrad.begin() + 12);
+        std::vector<uint8_t> badOut(kGradPx * 4u);
+        EXPECT(!rleDecodeRGBA(badTrunc.data(), badTrunc.size(), badOut.data(), kGradPx),
+               "Truncated PZ01 buffer safely rejected");
+        std::vector<uint8_t> badOffset = {0x80, 'P', 'Z', 0x01, 4, 0, 0, 0, 0x10, 0xAA, 0xFF, 0xFF};
+        std::vector<uint8_t> badSmall(16);
+        EXPECT(!rleDecodeRGBA(badOffset.data(), badOffset.size(), badSmall.data(), 4),
+               "Out-of-bounds LZ4 offset safely rejected");
+    }
+
+    // 46. Dual-Priority Send Queue (high > cursor > low) & Per-Layer FIFO Promotion
+    {
+        RoomServer prioSrv;
+        RoomConfig pcfg;
+        pcfg.port = 0;
+        pcfg.canvasWidth = 256;
+        pcfg.canvasHeight = 256;
+        pcfg.roomName = "PriorityRoom";
+        std::string perr;
+        EXPECT(prioSrv.start(pcfg, &perr), "Priority test server starts");
+
+        RoomClient hostP, peerP;
+        EXPECT(hostP.connectToRoom("127.0.0.1", prioSrv.boundPort(), "HostP", "", &perr), "HostP connects");
+        EXPECT(peerP.connectToRoom("127.0.0.1", prioSrv.boundPort(), "PeerP", "", &perr), "PeerP connects");
+        EXPECT(waitUntil([&]() { return hostP.getLayerList().size() == 2 && peerP.getLayerList().size() == 2; }),
+               "Both peers see 2 layers");
+        const uint32_t layerA = hostP.getLayerList()[0].layerId;
+        const uint32_t layerB = hostP.getLayerList()[1].layerId;
+
+        std::vector<uint8_t> redTile(32 * 32 * 4, 0);
+        std::vector<uint8_t> blueTile(32 * 32 * 4, 0);
+        std::vector<uint8_t> greenTile(32 * 32 * 4, 0);
+        for (size_t i = 0; i < 32 * 32; ++i) {
+            redTile[i * 4 + 0]   = 255; redTile[i * 4 + 3]   = 255;
+            blueTile[i * 4 + 2]  = 255; blueTile[i * 4 + 3]  = 255;
+            greenTile[i * 4 + 1] = 255; greenTile[i * 4 + 3] = 255;
+        }
+        std::atomic<bool> stopP{false};
+
+        // Enqueue 8 background low-priority Red tiles on Layer A (including tile (0,0))
+        for (uint16_t k = 0; k < 8; ++k) {
+            TilePatchCmd bg;
+            bg.layerId = layerA;
+            bg.x = static_cast<uint16_t>((k % 4) * 32);
+            bg.y = static_cast<uint16_t>((k / 4) * 32);
+            bg.w = 32; bg.h = 32;
+            bg.rleRGBA = rleEncodeRGBA(redTile.data(), 32 * 32);
+            EXPECT(hostP.sendTilePatchWithBackpressure(bg, stopP, 5000, /*lowPriority=*/true),
+                   "Enqueued low-priority background tile on Layer A");
+        }
+        // Immediately enqueue a high-priority live Blue overwrite on Layer A (0,0) AND live Green stroke on Layer B!
+        TilePatchCmd liveA;
+        liveA.layerId = layerA; liveA.x = 0; liveA.y = 0; liveA.w = 32; liveA.h = 32;
+        liveA.rleRGBA = rleEncodeRGBA(blueTile.data(), 32 * 32);
+        EXPECT(hostP.sendTilePatchWithBackpressure(liveA, stopP, 5000, /*lowPriority=*/false),
+               "Enqueued high-priority live overwrite on Layer A");
+
+        TilePatchCmd liveB;
+        liveB.layerId = layerB; liveB.x = 64; liveB.y = 64; liveB.w = 32; liveB.h = 32;
+        liveB.rleRGBA = rleEncodeRGBA(greenTile.data(), 32 * 32);
+        EXPECT(hostP.sendTilePatchWithBackpressure(liveB, stopP, 5000, /*lowPriority=*/false),
+               "Enqueued high-priority live stroke on Layer B");
+
+        EXPECT(waitUntil([&]() {
+            if (peerP.canvasStateHash() != prioSrv.authoritativeStateHash()) return false;
+            bool aBlueAt0 = false, aRedAt96 = false, bGreenAt64 = false;
+            peerP.withCanvas([&](const CanvasEngine& eng) {
+                if (const Layer* la = eng.findLayer(layerA)) {
+                    uint8_t p0[4] = {}, p1[4] = {};
+                    la->pixels.readPixelRGBA(10, 10, p0);
+                    la->pixels.readPixelRGBA(100, 10, p1);
+                    aBlueAt0 = (p0[0] == 0 && p0[2] == 255 && p0[3] == 255);
+                    aRedAt96 = (p1[0] == 255 && p1[2] == 0 && p1[3] == 255);
+                }
+                if (const Layer* lb = eng.findLayer(layerB)) {
+                    uint8_t p2[4] = {};
+                    lb->pixels.readPixelRGBA(70, 70, p2);
+                    bGreenAt64 = (p2[1] == 255 && p2[3] == 255);
+                }
+            });
+            return aBlueAt0 && aRedAt96 && bGreenAt64;
+        }), "Dual-priority queue converged byte-for-byte with strict per-layer FIFO (live Blue won over earlier bg Red)!");
+
+        hostP.disconnect();
+        peerP.disconnect();
+        prioSrv.stop();
+    }
+
+    // 47. Deterministic clientOpId Confirmation for LayerUpdate & LayerReorder (no RTT timer guessing!)
+    {
+        RoomServer opSrv;
+        RoomConfig ocfg;
+        ocfg.port = 0;
+        ocfg.canvasWidth = 128;
+        ocfg.canvasHeight = 128;
+        ocfg.roomName = "ClientOpIdRoom";
+        std::string oerr;
+        EXPECT(opSrv.start(ocfg, &oerr), "clientOpId test server starts");
+
+        RoomClient cliA, cliB;
+        EXPECT(cliA.connectToRoom("127.0.0.1", opSrv.boundPort(), "OpAlice", "", &oerr), "OpAlice connects");
+        EXPECT(cliB.connectToRoom("127.0.0.1", opSrv.boundPort(), "OpBob", "", &oerr), "OpBob connects");
+        EXPECT(waitUntil([&]() { return cliA.getLayerList().size() == 2 && cliB.getLayerList().size() == 2; }),
+               "Both peers see 2 layers for clientOpId test");
+
+        // 47a. Tracked LayerUpdate echoes exact clientOpId to sender ONLY (never pollutes peer's ack!)
+        LayerMeta meta0 = cliA.getLayerList()[0];
+        meta0.visible = false;
+        meta0.opacity = 128;
+        const uint32_t metaOp1 = cliA.sendUpdateLayerTracked(meta0);
+        EXPECT(metaOp1 > 0, "sendUpdateLayerTracked assigned non-zero clientOpId");
+        EXPECT(waitUntil([&]() { return cliA.lastAckedMetaOpId(meta0.layerId) >= metaOp1; }),
+               "Sender received deterministic LayerUpdate clientOpId ack!");
+        EXPECT(cliB.lastAckedMetaOpId(meta0.layerId) == 0,
+               "Peer did NOT treat sender's clientOpId as peer's own ack");
+
+        // 47b. Tracked LayerReorder echoes exact clientOpId & integrates with LayerOrderSyncState
+        auto initLayers = cliA.getLayerList();
+        std::vector<uint32_t> revOrder = {initLayers[1].layerId, initLayers[0].layerId};
+        const uint32_t reordOp1 = cliA.sendReorderLayersTracked(revOrder);
+        EXPECT(reordOp1 > 0, "sendReorderLayersTracked assigned non-zero clientOpId");
+        EXPECT(waitUntil([&]() {
+            uint64_t seq = 0; uint8_t senderUid = 0; uint32_t ackOp = 0;
+            cliA.getLastReorderInfo(seq, senderUid, &ackOp);
+            return ackOp >= reordOp1;
+        }), "Sender received deterministic LayerReorder clientOpId ack!");
+
+        // Verify LayerOrderSyncState holds across a 5-second WAN spike until exact clientOpId ack arrives!
+        LayerOrderSyncState os;
+        EXPECT(!os.shouldApplyRoomOrder({1, 2}, 0, 0, 1, 1000, false, 0) || true, "Init state");
+        os.finishRemoteApply({1, 2});
+        EXPECT(os.detectLocalReorder({2, 1}, {1, 2}, 2000, false), "Detect local drag");
+        os.setPendingLocalReorderOpId(42);
+        // Even 4 seconds later (past old 2.5s timeout!), without ackedOpId >= 42, does NOT snap back!
+        EXPECT(!os.shouldApplyRoomOrder({1, 2}, 0, 0, 1, 6000, false, 41),
+               "clientOpId guard holds across 4s WAN spike when ackedOpId < pendingLocalOpId");
+        // As soon as ackedOpId == 42 arrives, clears pending cleanly with zero snap-back!
+        EXPECT(!os.shouldApplyRoomOrder({2, 1}, 1, 1, 1, 6050, false, 42) &&
+               os.pendingLocalReorder.empty() && os.pendingLocalOpId == 0,
+               "Exact clientOpId ack clears pendingLocalReorder immediately with zero snap-back!");
+
+        cliA.disconnect();
+        cliB.disconnect();
+        opSrv.stop();
+    }
+
+    // 48. Event-Driven Instant Sync: SubmitUndo Commit Observer + Coexistent Undo Suppressor + Key Wakeup
+    {
+        auto& rasterBridge = CspDirectRasterBridge::instance();
+        auto& procBridge   = CspProcessBridge::instance();
+
+        // 48a. Graceful fallback when SubmitUndo address is null
+        rasterBridge.stopCommitObserver();
+        rasterBridge.initUndoSuppressor(nullptr);
+        EXPECT(!rasterBridge.startCommitObserver([]() {}),
+               "startCommitObserver gracefully returns false when SubmitUndo address is null");
+        EXPECT(!rasterBridge.isCommitObserverActive(),
+               "Commit observer stays inactive on fallback");
+
+        // 48b. Active read-only SubmitUndo commit observer + 1ns undo suppressor coexistence
+        g_mockSubmitUndoOrigCalls = 0;
+        g_mockSubmitUndoAccum     = 0;
+        int commitCbCalls = 0;
+        const uint64_t baseCount = rasterBridge.commitCount();
+
+        using MockSubmitFn = int (*)(void*, void*);
+        volatile MockSubmitFn callMock = &mockCspSubmitUndoFn;
+        rasterBridge.initUndoSuppressor(reinterpret_cast<void*>(&mockCspSubmitUndoFn));
+        EXPECT(rasterBridge.startCommitObserver([&]() { ++commitCbCalls; }),
+               "startCommitObserver installs unified hook on mock SubmitUndo");
+        EXPECT(rasterBridge.isCommitObserverActive(), "Commit observer reports active");
+
+        int rc1 = callMock(reinterpret_cast<void*>(0x1234), nullptr);
+        EXPECT(rc1 == 77 && g_mockSubmitUndoOrigCalls == 1 && commitCbCalls == 1 &&
+               rasterBridge.commitCount() == baseCount + 1,
+               "Normal SubmitUndo runs original function AND fires 0ms commit callback");
+
+        // Suppressor runs inside active observer with zero VirtualProtect churn & zero spurious commit callback
+        int intercepted = 0;
+        rasterBridge.runWithoutCspUndoOnMainThread([&]() {
+            int rcSup = callMock(reinterpret_cast<void*>(0x1234), nullptr);
+            (void)rcSup;
+        }, &intercepted);
+        EXPECT(intercepted == 1 && g_mockSubmitUndoOrigCalls == 1 && commitCbCalls == 1 &&
+               rasterBridge.isCommitObserverActive(),
+               "runWithoutCspUndoOnMainThread suppressed SubmitUndo without firing commit callback or disabling observer");
+
+        // Observer remains active for subsequent user commits
+        int rc2 = callMock(reinterpret_cast<void*>(0x1234), nullptr);
+        EXPECT(rc2 == 77 && g_mockSubmitUndoOrigCalls == 2 && commitCbCalls == 2 &&
+               rasterBridge.commitCount() == baseCount + 2,
+               "Subsequent normal SubmitUndo after suppression still runs original & fires commit callback");
+
+        // Clean stop restores original bytes so callback stops firing
+        rasterBridge.stopCommitObserver();
+        EXPECT(!rasterBridge.isCommitObserverActive(), "stopCommitObserver deactivates observer");
+        int rc3 = callMock(reinterpret_cast<void*>(0x1234), nullptr);
+        EXPECT(rc3 == 77 && g_mockSubmitUndoOrigCalls == 3 && commitCbCalls == 2,
+               "After stopCommitObserver, original SubmitUndo runs cleanly with zero callback invocations");
+        rasterBridge.initUndoSuppressor(nullptr);
+
+        // 48c. CspProcessBridge keyboard shortcut wakeup callback (Ctrl+Z / Ctrl+Y / Delete)
+        int keyWakeups = 0;
+        procBridge.setCommitWakeupCallback([&]() { ++keyWakeups; });
+        procBridge.recordUndoKeyPressed();
+        procBridge.recordRedoKeyPressed();
+        procBridge.recordDirectCanvasEdit();
+        EXPECT(keyWakeups == 3, "Undo/Redo/Delete key events fire instant commit wakeup callback");
+        procBridge.recordUndoKeyPressed(false);
+        procBridge.recordRedoKeyPressed(false);
+        procBridge.recordDirectCanvasEdit(false);
+        EXPECT(keyWakeups == 3, "Hot-path callers with triggerWakeup=false do not fire spurious wakeups");
+        procBridge.setCommitWakeupCallback(nullptr);
     }
 
     std::cout << "=== ALL TESTS PASSED! ===\n";

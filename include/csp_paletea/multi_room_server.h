@@ -19,7 +19,7 @@ namespace cspdp {
 
 struct MultiRoomServerConfig {
     uint16_t port               = kDefaultPort; // 0 = OS auto-pick port
-    size_t   maxRooms           = 16;
+    size_t   maxRooms           = 4;
     uint16_t maxCanvasSize      = 8192;
     int64_t  idleTimeoutSeconds = 3600;         // Reap completely empty rooms after 60 minutes
     bool     verboseLog         = false;

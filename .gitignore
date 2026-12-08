@@ -37,7 +37,6 @@
 /run_dual_test.bat
 /run_peer2_simulator.bat
 /install_to_csp.bat
-/package_for_friend.bat
 
 # Optional local checkout of the external build dependency
 /third_party/CSP-Smooth-Color/

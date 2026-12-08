@@ -1,240 +1,31 @@
 #include "csp_paletea/csp_direct_raster_bridge.h"
 #include "csp_paletea/csp_live_render_layer.h"
 #include "csp_paletea/csp_native_bridge.h"
-#include "csp_paletea/csp_process_bridge.h"
 
-#include "CustomAdjustmentLayer.h"
 #include "NativeCode.h"
-#include "json/json.h"
 
-#include <intrin.h>
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <set>
 #include <sstream>
+#include <string>
+#include <tuple>
+#include <vector>
 
 namespace cspdp {
 
 namespace {
 
-constexpr int kFilterLayerProperty = 700;
-
-struct RowLayout {
-    int destinationStride;
-    int unused;
-    int sourceStride;
-    int alphaStride;
-    int width;
-};
-
-using ManageCallable = void (*)(void*, void*, int);
-template <typename Invoke>
-struct alignas(8) CallableTable {
-    ManageCallable manage = nullptr;
-    Invoke         invoke;
-};
-
-struct Callable {
-    uintptr_t table = 0;
-    uint32_t  data[8]{};
-};
-static_assert(sizeof(Callable) == 40);
-
-struct LiveRowContext {
-    void*   source = nullptr;
-    int     x      = 0;
-    int     y      = 0;
-    int     rowIdx = 0;
-    bool    first  = true;
-    bool    isFullRes = false; // Only capture localObservedRGBA_ on true 1:1 full-res passes!
-    float   scaleX    = 1.0f;  // Mipmap -> full-res scale (e.g. 2.0 at 50% zoom, 8.0 in Navigator)
-    float   scaleY    = 1.0f;
-    std::shared_ptr<const void> remoteFrameHolder;
-    const uint8_t* remoteRGBA = nullptr;
-    uint16_t       remoteW    = 0;
-    uint16_t       remoteH    = 0;
-};
-
-// Cross-verified byte offset of (int32 mipW, int32 mipH) inside srcOff = *(source + 0x08).
-// We ONLY lock g_srcOffDimOffset when BOTH a Navigator pass (e.g. 250x250) AND a Full-Res pass
-// (e.g. 2000x2000) agree on the EXACT same offset inside [0..0xC0), making false matches impossible!
-std::atomic<int>       g_srcOffDimOffset{-1};
-std::atomic<uintptr_t> g_fullResSrcOff{0};
-std::atomic<uint64_t>  g_navCandMask{0};   // bit i = srcOff[i],srcOff[i+1] matched Navigator (rw,rh)
-std::atomic<uint64_t>  g_fullCandMask{0};  // bit i = srcOff[i],srcOff[i+1] matched FullRes (cw,ch)
-std::atomic<bool>      g_loggedNavDump{false};
-std::atomic<bool>      g_loggedFullDump{false};
-std::atomic<bool>      g_loggedDimLearn{false};
-
-void writeLiveLog(const std::string& msg);
-
-// Zero-syscall SEH reader for CSP's internal mipmap offscreen dimensions.
-void safeReadSrcOffDims(const void* source, const void* region,
-                        int canvasW, int canvasH,
-                        int& outMipW, int& outMipH, bool& outIsFullRes,
-                        uintptr_t& outSrcOff,
-                        bool& outWantNavDump, bool& outWantFullDump,
-                        int32_t outDumpWords[40],
-                        int& outLearnedOff) {
-    outMipW         = canvasW;
-    outMipH         = canvasH;
-    outIsFullRes    = true;
-    outSrcOff       = 0;
-    outWantNavDump  = false;
-    outWantFullDump = false;
-    outLearnedOff   = -1;
-    if (!source || !region || canvasW <= 0 || canvasH <= 0) return;
-
-    __try {
-        const auto* r32 = static_cast<const int32_t*>(region);
-        const int r0 = r32[0], r1 = r32[1], r2 = r32[2], r3 = r32[3];
-        const int rw = r2 - r0;
-        const int rh = r3 - r1;
-
-        uintptr_t srcOff = *reinterpret_cast<const uintptr_t*>(static_cast<const uint8_t*>(source) + 8);
-        outSrcOff = srcOff;
-        if (srcOff <= 0x10000000ULL) return;
-
-        // 1. Identify obvious Navigator thumbnail (single tile at (0,0) smaller than 256x256)
-        const bool isNavPass = (r0 == 0 && r1 == 0 && rw > 0 && rh > 0 &&
-                                rw < 256 && rh < 256 &&
-                                (canvasW >= 512 || canvasH >= 512));
-
-        // 2. Identify guaranteed 1:1 full-resolution canvas pass (any tile extending past half-canvas!)
-        const bool isGuaranteedFull = (!isNavPass && (r2 > canvasW / 2 || r3 > canvasH / 2));
-        if (isGuaranteedFull) {
-            g_fullResSrcOff.store(srcOff, std::memory_order_relaxed);
-        }
-
-        // 3. Cross-verified offset learning within the real srcOff header [0..0xC0) (48 int32s)
-        int dimOff = g_srcOffDimOffset.load(std::memory_order_relaxed);
-        if (dimOff < 0) {
-            const auto* p32 = reinterpret_cast<const int32_t*>(srcOff);
-            if (isNavPass && g_navCandMask.load(std::memory_order_relaxed) == 0) {
-                uint64_t mask = 0;
-                for (int idx = 0; idx < 46; ++idx) {
-                    if (p32[idx] == rw && p32[idx + 1] == rh) {
-                        mask |= (1ULL << idx);
-                    }
-                }
-                g_navCandMask.store(mask | (1ULL << 63), std::memory_order_relaxed);
-                if (!g_loggedNavDump.exchange(true)) {
-                    outWantNavDump = true;
-                    std::memcpy(outDumpWords, p32, 40 * sizeof(int32_t));
-                }
-            } else if (isGuaranteedFull && g_fullCandMask.load(std::memory_order_relaxed) == 0) {
-                uint64_t mask = 0;
-                for (int idx = 0; idx < 46; ++idx) {
-                    if (p32[idx] == canvasW && p32[idx + 1] == canvasH) {
-                        mask |= (1ULL << idx);
-                    }
-                }
-                g_fullCandMask.store(mask | (1ULL << 63), std::memory_order_relaxed);
-                if (!g_loggedFullDump.exchange(true)) {
-                    outWantFullDump = true;
-                    std::memcpy(outDumpWords, p32, 40 * sizeof(int32_t));
-                }
-            }
-
-            const uint64_t navM  = g_navCandMask.load(std::memory_order_relaxed) & ~(1ULL << 63);
-            const uint64_t fullM = g_fullCandMask.load(std::memory_order_relaxed) & ~(1ULL << 63);
-            const uint64_t both  = navM & fullM;
-            if (both != 0) {
-                for (int idx = 0; idx < 46; ++idx) {
-                    if (both & (1ULL << idx)) {
-                        dimOff = idx * 4;
-                        g_srcOffDimOffset.store(dimOff, std::memory_order_relaxed);
-                        outLearnedOff = dimOff;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 4. Determine exact (mipW, mipH, isFullRes)
-        if (dimOff >= 0) {
-            const int w = *reinterpret_cast<const int32_t*>(srcOff + dimOff);
-            const int h = *reinterpret_cast<const int32_t*>(srcOff + dimOff + 4);
-            if (w > 0 && h > 0 && w <= 32768 && h <= 32768) {
-                outMipW = w;
-                outMipH = h;
-                outIsFullRes = (w == canvasW && h == canvasH);
-                return;
-            }
-        }
-
-        // Safe fallback (zero false scaling!):
-        if (isNavPass) {
-            outMipW      = rw;
-            outMipH      = rh;
-            outIsFullRes = false;
-            return;
-        }
-        const uintptr_t knownFull = g_fullResSrcOff.load(std::memory_order_relaxed);
-        if (knownFull != 0 && srcOff != knownFull) {
-            // Different offscreen object than full-res (e.g. 50%/25% mipmap) -> NEVER capture into localObservedRGBA_!
-            outIsFullRes = false;
-            outMipW      = canvasW;
-            outMipH      = canvasH;
-            return;
-        }
-        outMipW      = canvasW;
-        outMipH      = canvasH;
-        outIsFullRes = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outMipW      = canvasW;
-        outMipH      = canvasH;
-        outIsFullRes = true;
-    }
-}
-
 void writeLiveLog(const std::string& msg) {
-    wchar_t tmpDir[MAX_PATH] = {};
-    if (GetTempPathW(MAX_PATH, tmpDir) == 0) return;
-    std::ofstream ofs(std::filesystem::path(tmpDir) / "CSPPaletea.log", std::ios::app);
-    if (ofs) ofs << "[LiveRender] " << msg << "\n";
+    wchar_t tmp[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, tmp) == 0) return;
+    std::filesystem::path p = std::filesystem::path(tmp) / L"CSPPaletea.log";
+    std::ofstream ofs(p, std::ios::app);
+    if (ofs) ofs << "[CspBootstrap] " << msg << "\n";
 }
-
-bool readController(const void* controllerRoot, void*& outObj, void*& outCtrl) {
-    if (!controllerRoot || !CspNativeBridge::isPtrValid(reinterpret_cast<uintptr_t>(controllerRoot), 8)) {
-        return false;
-    }
-    uintptr_t app = *reinterpret_cast<const uintptr_t*>(controllerRoot);
-    if (!app || !CspNativeBridge::isPtrValid(app + 0x1D0, 16)) return false;
-    outObj  = *reinterpret_cast<void* const*>(app + 0x1D0);
-    outCtrl = *reinterpret_cast<void* const*>(app + 0x1D8);
-    if (!outObj || !outCtrl) return false;
-    return CspNativeBridge::isPtrValid(reinterpret_cast<uintptr_t>(outObj), 0x108) &&
-           CspNativeBridge::isPtrValid(reinterpret_cast<uintptr_t>(outCtrl), 16);
-}
-
-} // namespace
-
-CspLiveRenderLayer& CspLiveRenderLayer::instance() {
-    static CspLiveRenderLayer inst;
-    return inst;
-}
-
-void CspLiveRenderLayer::Retain(const SharedInfo& ref) {
-    if (ref.control) {
-        InterlockedIncrement(reinterpret_cast<LONG*>(static_cast<uint8_t*>(ref.control) + 8));
-    }
-}
-
-void CspLiveRenderLayer::Release(const SharedInfo& ref) {
-    if (!ref.control) return;
-    auto* ctrl = static_cast<uint8_t*>(ref.control);
-    if (InterlockedDecrement(reinterpret_cast<LONG*>(ctrl + 8)) != 0) return;
-    using ReleaseFn = void (*)(void*);
-    const auto* vt = *reinterpret_cast<ReleaseFn**>(ctrl);
-    vt[1](ctrl);
-    if (InterlockedDecrement(reinterpret_cast<LONG*>(ctrl + 12)) == 0) {
-        vt[2](ctrl);
-    }
-}
-
-namespace {
 
 bool buildCleanPeImageFromDisk(std::vector<uint8_t>& outImage, uint32_t expectedImageSize) {
     wchar_t exePath[MAX_PATH] = {};
@@ -273,8 +64,518 @@ bool buildCleanPeImageFromDisk(std::vector<uint8_t>& outImage, uint32_t expected
 
 } // namespace
 
+bool CspLiveRenderLayer::scanPeImage(const uint8_t* scanBase, uint32_t scanSize,
+                                     uint32_t textRva, uint32_t textSize,
+                                     uint32_t unwindRva, uint32_t unwindSize,
+                                     CspBootstrapResult& out, std::string& outLog) {
+    out = CspBootstrapResult{};
+    std::ostringstream log;
+
+    if (!scanBase || textRva >= scanSize || textSize > scanSize - textRva ||
+        unwindRva >= scanSize || !unwindSize || unwindSize > scanSize - unwindRva ||
+        (unwindSize % sizeof(NativeCode::FunctionRange)) != 0) {
+        outLog = "Invalid PE image ranges";
+        return false;
+    }
+
+    const auto* funcs = reinterpret_cast<const NativeCode::FunctionRange*>(scanBase + unwindRva);
+    const NativeCode::Code code(scanBase, scanSize, textRva, textSize, funcs,
+                                unwindSize / sizeof(NativeCode::FunctionRange));
+
+    auto matchesStr = [&](uint32_t at, const char* s) {
+        const size_t n = std::strlen(s);
+        return at && n < scanSize - at && scanBase[at + n] == 0 && std::memcmp(scanBase + at, s, n) == 0;
+    };
+
+    // 1. ControllerRoot (stable across CSP 2.x / 3.x / 4.x / 5.0 / 5.2.1+)
+    {
+        const auto roots = code.Find(
+            "40 53 48 83 EC 20 48 83 3D ?? ?? ?? ?? 00 48 8B D9 74 36 E8 ?? ?? ?? ?? "
+            "8B C8 E8 ?? ?? ?? ?? 85 C0 75 2E 48 8B CB");
+        if (roots.size() == 1) {
+            out.controllerRootRva = code.Relative(roots.front() + 6, 3, 8);
+        }
+        if (!out.controllerRootRva) {
+            log << "ControllerRoot missing (matches=" << roots.size() << "); ";
+        }
+    }
+
+    // 2. Dynamic Command Tokens + CommandLookup + CommandDispatch
+    uint32_t invertTokenRva = 0;
+    std::vector<std::string> seenFolderCmdNames;
+    for (uint32_t at : code.Find("4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E9 ?? ?? ?? ??")) {
+        const uint32_t strRva = code.Relative(at, 3, 7);
+        const uint32_t tokRva = code.Relative(at + 14, 3, 7);
+        if (!strRva || !tokRva) continue;
+
+        if (!invertTokenRva && matchesStr(strRva, "layeradjustmentinvertnew")) {
+            invertTokenRva = tokRva;
+        }
+        if (!out.rasterNewTokenRva && (matchesStr(strRva, "layerrasternew") || matchesStr(strRva, "newrasterlayer"))) {
+            out.rasterNewTokenRva = tokRva;
+        } else if (!out.folderNewTokenRva && (matchesStr(strRva, "layerfoldernew") ||
+                                              matchesStr(strRva, "newlayerfolder") ||
+                                              matchesStr(strRva, "layernewfolder") ||
+                                              matchesStr(strRva, "layerfoldercreate") ||
+                                              matchesStr(strRva, "layerfoldermake"))) {
+            out.folderNewTokenRva = tokRva;
+        } else if (!out.layerDeleteTokenRva && (matchesStr(strRva, "layerdelete") || matchesStr(strRva, "deletelayer"))) {
+            out.layerDeleteTokenRva = tokRva;
+        } else if (!out.layerMoveUpTokenRva && (matchesStr(strRva, "layerorderup") || matchesStr(strRva, "layermoveup"))) {
+            out.layerMoveUpTokenRva = tokRva;
+        } else if (!out.layerMoveDnTokenRva && (matchesStr(strRva, "layerorderdown") || matchesStr(strRva, "layermovedown"))) {
+            out.layerMoveDnTokenRva = tokRva;
+        } else if (!out.layerSelectUpTokenRva && (matchesStr(strRva, "layerselectupperlayer") ||
+                                                  matchesStr(strRva, "layerselectupper") ||
+                                                  matchesStr(strRva, "layerselectup") ||
+                                                  matchesStr(strRva, "selectupperlayer") ||
+                                                  matchesStr(strRva, "layerup"))) {
+            out.layerSelectUpTokenRva = tokRva;
+        } else if (!out.layerSelectDnTokenRva && (matchesStr(strRva, "layerselectlowerlayer") ||
+                                                  matchesStr(strRva, "layerselectlower") ||
+                                                  matchesStr(strRva, "layerselectdown") ||
+                                                  matchesStr(strRva, "selectlowerlayer") ||
+                                                  matchesStr(strRva, "layerdown"))) {
+            out.layerSelectDnTokenRva = tokRva;
+        }
+
+        if (!out.folderNewTokenRva && seenFolderCmdNames.size() < 12 && strRva < scanSize) {
+            const char* sPtr = reinterpret_cast<const char*>(scanBase + strRva);
+            const size_t maxLen = std::min<size_t>(64, scanSize - strRva);
+            size_t slen = 0;
+            while (slen < maxLen && sPtr[slen] >= 0x20 && sPtr[slen] < 0x7F) ++slen;
+            if (slen >= 6 && slen < maxLen && sPtr[slen] == 0) {
+                std::string cmdStr(sPtr, slen);
+                if (cmdStr.find("folder") != std::string::npos || cmdStr.find("Folder") != std::string::npos) {
+                    seenFolderCmdNames.push_back(std::move(cmdStr));
+                }
+            }
+        }
+    }
+
+    if (invertTokenRva) {
+        uint32_t lookup = 0;
+        uint32_t dispatch = 0;
+        bool ambiguous = false;
+        // 41 8B C7 on CSP <=5.0, 41 8B C4 on CSP 5.2.1+
+        for (uint32_t at : code.Find("48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B C8 E8 ?? ?? ?? ?? 41 8B ?? E9 ?? ?? ?? ??")) {
+            if (code.Relative(at, 3, 7) != invertTokenRva) continue;
+            if (dispatch) {
+                ambiguous = true;
+                break;
+            }
+            lookup = code.Call(at + 7);
+            dispatch = code.Call(at + 14);
+        }
+        if (!ambiguous && lookup && dispatch &&
+            code.Match(dispatch, "33 D2 E9 ?? ?? ?? ??") &&
+            code.Match(code.Relative(dispatch + 2, 1, 5),
+                       "48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 ?? "
+                       "83 3D ?? ?? ?? ?? 00 7F ?? 85 C9 74 ?? 45 33 C9 44 8B C2 8B D1 48 8B C8 E8")) {
+            out.commandLookupRva   = lookup;
+            out.commandDispatchRva = dispatch;
+        } else {
+            log << "CommandDispatch validation failed; ";
+        }
+    } else {
+        log << "InvertCommandToken missing; ";
+    }
+
+    // 3. GetLayer + SubmitUndo + NotifyChange (supports both CSP <=5.0 and CSP 5.2.1+ MSVC codegen)
+    {
+        struct SelectedPat {
+            const char* pattern;
+            uint32_t callOff;
+        };
+        const SelectedPat selPats[] = {
+            // CSP 2.x - 5.0.x
+            {"48 8D 54 24 60 48 8B 0E E8 ?? ?? ?? ?? 90 0F 28 44 24 60 66 0F 7F 45 40", 8},
+            // CSP 5.2.1+
+            {"48 8D 55 ?? 48 8B 0F E8 ?? ?? ?? ?? 90 0F 28 45 ?? 66 0F 7F 44 24 ??", 7},
+        };
+        struct EditCallPat {
+            const char* pattern;
+            uint32_t callOff;
+        };
+        const EditCallPat editCallPats[] = {
+            // CSP 2.x - 5.0.x
+            {"44 89 64 24 20 4C 8D 8D ?? ?? ?? ?? 4C 8D 44 24 78 48 8D 55 50 48 8D 4D A0 E8 ?? ?? ?? ?? 90", 25},
+            // CSP 5.2.1+ (rbp-relative arg4)
+            {"44 89 7C 24 20 4C 8D 4D ?? 4C 8D 45 ?? 48 8D 54 24 ?? 48 8D 4C 24 ?? E8 ?? ?? ?? ??", 23},
+            // CSP 5.2.1+ (rsp-relative arg4)
+            {"44 89 7C 24 20 4C 8D 4D ?? 4C 8D 44 24 ?? 48 8D 54 24 ?? 48 8D 4C 24 ?? E8 ?? ?? ?? ??", 24},
+        };
+
+        std::set<std::tuple<uint32_t, uint32_t, uint32_t>> triples;
+        for (const auto& sp : selPats) {
+            for (uint32_t at : code.Find(sp.pattern)) {
+                const uint32_t getLayer = code.Call(at + sp.callOff);
+                const auto layerGetter = code.Containing(getLayer);
+                const auto settings = code.Containing(at);
+                if (!layerGetter.begin || !settings.begin) continue;
+                if (code.Find("48 8B 89 00 01 00 00 48 85 C9", layerGetter.begin, layerGetter.end).size() != 1) {
+                    continue;
+                }
+
+                std::set<uint32_t> editTargets;
+                for (const auto& ep : editCallPats) {
+                    for (uint32_t ec : code.Find(ep.pattern, settings.begin, settings.end)) {
+                        const uint32_t target = code.Call(ec + ep.callOff);
+                        if (target) editTargets.insert(target);
+                    }
+                }
+                for (uint32_t et : editTargets) {
+                    const auto editFn = code.Containing(et);
+                    if (!editFn.begin) continue;
+
+                    auto makes = code.Find("48 8D 55 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 90 49 8B D7 48 8B 4D ?? E8",
+                                           editFn.begin, editFn.end);
+                    if (makes.empty()) {
+                        makes = code.Find("48 8D 55 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 90 48 8B D7 48 8B 4D ?? E8",
+                                          editFn.begin, editFn.end);
+                    }
+                    const auto commits = code.Find("48 8D 55 ?? 48 8B 0E E8 ?? ?? ?? ?? EB ??",
+                                                   editFn.begin, editFn.end);
+                    auto refreshes = code.Find("48 8D 55 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 90 BF FF FF FF FF",
+                                               editFn.begin, editFn.end);
+                    if (refreshes.empty()) {
+                        refreshes = code.Find("48 8D 55 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 90 48 8B 5D ?? BF FF FF FF FF",
+                                              editFn.begin, editFn.end);
+                    }
+                    if (makes.size() == 1 && commits.size() == 1 && refreshes.size() == 1) {
+                        const uint32_t su = code.Call(commits.front() + 7);
+                        const uint32_t nc = code.Call(refreshes.front() + 8);
+                        if (su && nc) {
+                            triples.emplace(getLayer, su, nc);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (triples.size() == 1) {
+            std::tie(out.getLayerRva, out.submitUndoRva, out.notifyChangeRva) = *triples.begin();
+        } else {
+            log << "EditTransaction triple ambiguous/missing (unique=" << triples.size() << "); ";
+        }
+    }
+
+    if (!out.hasCore()) {
+        outLog = log.str();
+        return false;
+    }
+
+    // 4. Native Layer Renaming + Dynamic LayerObject struct layout offsets (CSP <=5.0 & 5.2.1+)
+    {
+        // 4a. LayerNameVtable (via MakeItem -> itemCtor -> labelCtor)
+        const auto creates = code.Find(
+            "48 8B 03 44 89 70 08 48 8B 0B 48 83 C1 10 48 8B D5 E8 ?? ?? ?? ?? 48 8B 0B "
+            "48 83 C1 48 8B D6 E8 ?? ?? ?? ?? 48 8B C3");
+        if (creates.size() == 1) {
+            const auto makeItem = code.Containing(creates.front());
+            if (makeItem.begin && code.Match(makeItem.begin,
+                    "48 89 5C 24 10 48 89 6C 24 18 48 89 4C 24 08 56 57 41 56 48 83 EC 30 "
+                    "41 8B F1 49 8B E8 44 8B F2 48 8B D9 33 FF 89 7C 24 20 B9 C0 00 00 00 "
+                    "E8 ?? ?? ?? ?? 48 89 44 24 28 48 85 C0 74 0B 48 8B C8 E8")) {
+                const uint32_t itemCtor = code.Call(makeItem.begin + 64);
+                if (itemCtor && code.Match(itemCtor,
+                        "48 89 4C 24 08 53 48 83 EC 20 48 8B D9 48 8D 05 ?? ?? ?? ?? 48 89 01 48 83 C1 10 E8")) {
+                    const uint32_t labelCtor = code.Call(itemCtor + 27);
+                    if (labelCtor && code.Match(labelCtor,
+                            "40 53 48 83 EC 20 48 8D 05 ?? ?? ?? ?? 48 8B D9 48 89 01 33 C0 48 89 41 08 48 89 41 10 E8")) {
+                        out.layerNameVtableRva = code.Relative(labelCtor + 6, 3, 7);
+                    }
+                }
+            }
+        }
+
+        // 4b. MenuResizeLabel (CSP <=5.0 stringSet path, then CSP 5.2.1+ direct signature)
+        const auto stringSets = code.Find(
+            "48 8B FA 48 C7 C3 FF FF FF FF 48 FF C3 80 3C 1A 00 75 F7 8B D3 E8 ?? ?? ?? ?? 45 33 C9 4C 8B C0");
+        if (stringSets.size() == 1) {
+            const uint32_t rz = code.Call(stringSets.front() + 21);
+            const auto rzBody = code.Containing(rz);
+            if (rzBody.begin && rzBody.begin == rz &&
+                code.Match(rz, "48 89 5C 24 18 55 56 57 41 56 41 57 48 83 EC 60 4C 63 F2 48 8B F9") &&
+                code.Find("44 89 77 18 33 D2 66 42 89 14 70", rzBody.begin, rzBody.end).size() == 1) {
+                out.menuResizeLabelRva = rz;
+            }
+        }
+        if (!out.menuResizeLabelRva) {
+            const auto rz52 = code.Find(
+                "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 40 "
+                "4C 63 EA 48 8B D9 45 33 E4 45 8D 7D 01 48 C7 C6 FF FF FF FF BD 08 00 00 00 44 3B 79 1C");
+            if (rz52.size() == 1) {
+                const auto rzBody = code.Containing(rz52.front());
+                if (rzBody.begin && rzBody.begin == rz52.front() &&
+                    code.Find("44 89 6B 18 66 46 89 24 68", rzBody.begin, rzBody.end).size() == 1) {
+                    out.menuResizeLabelRva = rz52.front();
+                }
+            }
+        }
+
+        // 4c. Serialized LayerName & LayerFolder offsets (auto-detects +0x1BC vs +0x1C4 shift in CSP 5.2.1!)
+        uint32_t layerNameTok = 0;
+        bool layerNameTokAmbig = false;
+        std::vector<uint32_t> layerFolderToks;
+        for (uint32_t at : code.Find("48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8D 0D")) {
+            const uint32_t key = code.Relative(at, 3, 7);
+            const uint32_t tok = code.Relative(at + 7, 3, 7);
+            if (!key || !tok) continue;
+            if (matchesStr(key, "LayerName")) {
+                if (layerNameTok && layerNameTok != tok) layerNameTokAmbig = true;
+                layerNameTok = tok;
+            } else if (matchesStr(key, "LayerFolder")) {
+                layerFolderToks.push_back(tok);
+            }
+        }
+
+        uint32_t layerNameSite = 0;
+        if (layerNameTok && !layerNameTokAmbig) {
+            struct NameSitePat {
+                const char* pat;
+                uint32_t call1Off;
+                uint32_t tokOff;
+                uint32_t call2Off;
+            };
+            const NameSitePat namePats[] = {
+                // CSP <=5.0
+                {"48 8D 91 ?? ?? ?? ?? 48 8D 4C 24 ?? E8 ?? ?? ?? ?? 4C 8B C0 48 8D 15 ?? ?? ?? ?? 48 8B CE E8 ?? ?? ?? ??", 12, 20, 30},
+                // CSP 5.2.1+
+                {"48 8D 91 ?? ?? ?? ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 4C 8B C0 48 8D 15 ?? ?? ?? ?? 48 8B CE E8 ?? ?? ?? ??", 11, 19, 29},
+            };
+            std::vector<uint32_t> sites;
+            for (const auto& np : namePats) {
+                for (uint32_t at : code.Find(np.pat)) {
+                    if (code.Relative(at + np.tokOff, 3, 7) != layerNameTok) continue;
+                    if (!code.Call(at + np.call1Off) || !code.Call(at + np.call2Off)) continue;
+                    sites.push_back(at);
+                }
+            }
+            if (sites.size() == 1) {
+                layerNameSite = sites.front();
+                int32_t disp = 0;
+                std::memcpy(&disp, scanBase + layerNameSite + 3, sizeof(disp));
+                if (disp > 0 && (disp % sizeof(void*)) == 0) {
+                    out.layerNameOffset = static_cast<uint32_t>(disp);
+                }
+            }
+        }
+
+        // 4d. Learn LayerFolder / Parent / Children offsets dynamically from serializer + ChildCount + Parent getters
+        uint32_t learnedFolderOff = 0;
+        if (layerNameSite && !layerFolderToks.empty()) {
+            const auto serFn = code.Containing(layerNameSite);
+            if (serFn.begin) {
+                struct FolderPat {
+                    const char* pat;
+                    uint32_t tokOff;
+                };
+                const FolderPat folderPats[] = {
+                    {"8B 93 ?? ?? 00 00 48 8D 4C 24 ?? E8 ?? ?? ?? ?? 4C 8B C0 48 8D 15 ?? ?? ?? ??", 19},
+                    {"8B 93 ?? ?? 00 00 48 8D 4D ?? E8 ?? ?? ?? ?? 4C 8B C0 48 8D 15 ?? ?? ?? ??", 18},
+                };
+                std::set<uint32_t> foundOffs;
+                for (const auto& fp : folderPats) {
+                    for (uint32_t at : code.Find(fp.pat, serFn.begin, serFn.end)) {
+                        const uint32_t tok = code.Relative(at + fp.tokOff, 3, 7);
+                        if (std::find(layerFolderToks.begin(), layerFolderToks.end(), tok) != layerFolderToks.end()) {
+                            uint32_t disp = 0;
+                            std::memcpy(&disp, scanBase + at + 2, sizeof(disp));
+                            if (disp >= 0x180 && disp <= 0x260) {
+                                foundOffs.insert(disp);
+                            }
+                        }
+                    }
+                }
+                if (foundOffs.size() == 1) {
+                    learnedFolderOff = *foundOffs.begin();
+                }
+            }
+        }
+
+        uint32_t learnedChildBeg = 0, learnedChildEnd = 0;
+        {
+            std::set<std::pair<uint32_t, uint32_t>> childPairs;
+            for (uint32_t at : code.Find("48 8B 81 ?? ?? 00 00 48 2B 81 ?? ?? 00 00 48 C1 F8 04 C3")) {
+                uint32_t endOff = 0, begOff = 0;
+                std::memcpy(&endOff, scanBase + at + 3, sizeof(endOff));
+                std::memcpy(&begOff, scanBase + at + 10, sizeof(begOff));
+                if (endOff != begOff + 8) continue;
+                if (learnedFolderOff) {
+                    if (begOff == learnedFolderOff + 0x24) childPairs.emplace(begOff, endOff);
+                } else if (begOff >= 0x1D0 && begOff <= 0x220) {
+                    childPairs.emplace(begOff, endOff);
+                }
+            }
+            if (childPairs.size() == 1) {
+                learnedChildBeg = childPairs.begin()->first;
+                learnedChildEnd = childPairs.begin()->second;
+            }
+        }
+
+        uint32_t learnedParentPtr = 0, learnedParentCtrl = 0;
+        {
+            std::set<std::pair<uint32_t, uint32_t>> parentPairs;
+            for (uint32_t at : code.Find(
+                     "48 83 EC 18 45 33 D2 4C 8B C9 4C 89 12 4C 8B 81 ?? ?? 00 00 4C 89 42 08 4D 85 C0 74 1B")) {
+                uint32_t ctrlOff = 0;
+                std::memcpy(&ctrlOff, scanBase + at + 16, sizeof(ctrlOff));
+                if (ctrlOff < 8) continue;
+                if (learnedFolderOff) {
+                    if (ctrlOff == learnedFolderOff + 0x0C) parentPairs.emplace(ctrlOff - 8, ctrlOff);
+                } else if (ctrlOff >= 0x1B8 && ctrlOff <= 0x210) {
+                    parentPairs.emplace(ctrlOff - 8, ctrlOff);
+                }
+            }
+            if (parentPairs.size() == 1) {
+                learnedParentPtr  = parentPairs.begin()->first;
+                learnedParentCtrl = parentPairs.begin()->second;
+            }
+        }
+
+        if (learnedFolderOff) {
+            out.layerLayout.folderFlagsOffset   = learnedFolderOff;
+            out.layerLayout.parentPtrOffset     = learnedParentPtr  ? learnedParentPtr  : (learnedFolderOff + 0x04);
+            out.layerLayout.parentCtrlOffset    = learnedParentCtrl ? learnedParentCtrl : (learnedFolderOff + 0x0C);
+            out.layerLayout.childrenBeginOffset = learnedChildBeg   ? learnedChildBeg   : (learnedFolderOff + 0x24);
+            out.layerLayout.childrenEndOffset   = learnedChildEnd   ? learnedChildEnd   : (learnedFolderOff + 0x2C);
+            out.layerLayoutLearned = true;
+        } else if (learnedChildBeg && learnedChildEnd) {
+            out.layerLayout.childrenBeginOffset = learnedChildBeg;
+            out.layerLayout.childrenEndOffset   = learnedChildEnd;
+            out.layerLayout.folderFlagsOffset   = learnedChildBeg - 0x24;
+            out.layerLayout.parentPtrOffset     = learnedParentPtr  ? learnedParentPtr  : (learnedChildBeg - 0x20);
+            out.layerLayout.parentCtrlOffset    = learnedParentCtrl ? learnedParentCtrl : (learnedChildBeg - 0x18);
+            out.layerLayoutLearned = true;
+        }
+    }
+
+    // 5. Hook-free CSP Viewport Transform functions (CSP <=5.0 & CSP 5.2.1+)
+    {
+        // Try CSP <=5.0 pattern first
+        const auto vpSites50 = code.Find(
+            "66 0F 73 D8 08 66 48 0F 7E C1 48 85 C9 74 07 8B C3 F0 0F C1 41 08 "
+            "4C 8D 85 ?? ?? ?? ?? 48 8D 55 ?? 48 8D 4D ?? "
+            "E8 ?? ?? ?? ?? "
+            "0F 10 00 F2 0F 11 87 A0 02 00 00 66 0F 15 C0 F2 0F 11 87 A8 02 00 00");
+        if (vpSites50.size() == 1) {
+            const uint32_t site = vpSites50.front();
+            out.winToCanvasRva = code.Call(site + 37);
+            const auto navFn = code.Containing(site);
+            if (navFn.begin && navFn.begin < site) {
+                const auto pairs = code.Find(
+                    "E8 ?? ?? ?? ?? 90 48 8D 95 ?? ?? ?? ?? 48 8B 4C 24 ?? E8 ?? ?? ?? ?? 33 D2",
+                    navFn.begin, site);
+                if (pairs.size() == 1) {
+                    out.getViewFromDocRva = code.Call(pairs.front());
+                    out.getViewRectRva    = code.Call(pairs.front() + 18);
+                }
+            }
+        } else {
+            // Try CSP 5.2.1+ pattern
+            const auto vpSites52 = code.Find(
+                "66 0F 73 D8 08 66 48 0F 7E C0 48 85 C0 74 04 F0 FF 40 08 "
+                "4C 8D 45 ?? 48 8D 55 ?? 48 8D 4D ?? "
+                "E8 ?? ?? ?? ?? "
+                "F2 0F 10 40 08 48 8B 00 48 89 83 A0 02 00 00 F2 0F 11 83 A8 02 00 00");
+            if (vpSites52.size() == 1) {
+                const uint32_t site = vpSites52.front();
+                out.winToCanvasRva = code.Call(site + 31);
+                const auto navFn = code.Containing(site);
+                if (navFn.begin && navFn.begin < site) {
+                    const auto pairs = code.Find(
+                        "E8 ?? ?? ?? ?? 90 48 8D 55 ?? 48 8B 4D ?? E8 ?? ?? ?? ?? 33 D2",
+                        navFn.begin, site);
+                    if (pairs.size() == 1) {
+                        out.getViewFromDocRva = code.Call(pairs.front());
+                        out.getViewRectRva    = code.Call(pairs.front() + 14);
+                    }
+                }
+            }
+        }
+
+        if (out.winToCanvasRva && out.getViewFromDocRva && out.getViewRectRva) {
+            const auto ctrlSites50 = code.Find(
+                "48 8B 83 ?? ?? 00 00 45 33 ED 48 85 C0 0F 84 ?? ?? ?? ?? "
+                "48 89 45 ?? 48 8B 8B ?? ?? 00 00 48 89 4D ?? "
+                "48 85 C9 74 07 8B C6 F0 0F C1 41 08 "
+                "4C 8D 45 ?? 48 8D 54 24 ?? 48 8B CB E8 ?? ?? ?? ?? 90");
+            if (ctrlSites50.size() == 1) {
+                const uint32_t ch = ctrlSites50.front();
+                std::memcpy(&out.activeItemOffset, scanBase + ch + 3, sizeof(out.activeItemOffset));
+                out.getCtrlForItemRva = code.Call(ch + 58);
+            } else {
+                const auto ctrlSites52 = code.Find(
+                    "48 8B 83 ?? ?? 00 00 48 85 C0 0F 84 ?? ?? ?? ?? "
+                    "48 89 45 ?? 48 8B 83 ?? ?? 00 00 48 89 45 ?? "
+                    "48 85 C0 74 04 F0 FF 40 08 "
+                    "4C 8D 45 ?? 48 8D 54 24 ?? 48 8B CB E8 ?? ?? ?? ?? 90");
+                if (ctrlSites52.size() == 1) {
+                    const uint32_t ch = ctrlSites52.front();
+                    std::memcpy(&out.activeItemOffset, scanBase + ch + 3, sizeof(out.activeItemOffset));
+                    out.getCtrlForItemRva = code.Call(ch + 52);
+                }
+            }
+        }
+    }
+
+    // 6. O(1) native LayerObject_SelectThisLayer_Func across CSP 2.x/3.x/4.x/5.0/5.2.1+
+    {
+        auto selSites = code.Find(
+            "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 "
+            "48 8D AC 24 E0 FE FF FF 48 81 EC 20 02 00 00 "
+            "48 8B 05 ?? ?? ?? ?? "
+            "48 33 C4 48 89 85 10 01 00 00 "
+            "44 89 4C 24 28 41 8B D8 4C 8B F2 4C 8B F9 "
+            "48 89 4C 24 60 48 89 54 24 68 "
+            "48 8B 01 48 89 44 24 30 48 8B 49 08 48 89 4C 24 38");
+        if (selSites.size() != 1) {
+            selSites = code.Find(
+                "48 89 5C 24 ?? 55 56 57 41 54 41 55 41 56 41 57 "
+                "48 8D AC 24 ?? ?? FF FF 48 81 EC ?? ?? 00 00 "
+                "48 8B 05 ?? ?? ?? ?? "
+                "48 33 C4 48 89 85 ?? ?? 00 00 "
+                "44 89 4C 24 ?? 41 8B D8 4C 8B F2 4C 8B F9 "
+                "48 89 4C 24 ?? 48 89 54 24 ?? "
+                "48 8B 01 48 89 44 24 ?? 48 8B 49 08 48 89 4C 24 ??");
+        }
+        if (selSites.size() != 1) {
+            // CSP 5.2.1+
+            selSites = code.Find(
+                "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 "
+                "48 8D 6C 24 ?? 48 81 EC ?? ?? 00 00 "
+                "48 8B 05 ?? ?? ?? ?? "
+                "48 33 C4 48 89 45 ?? "
+                "44 89 4C 24 ?? 41 8B F0 4C 8B FA 4C 8B E1 "
+                "48 89 4C 24 ?? 48 89 54 24 ?? "
+                "48 8B 01 48 89 44 24 ?? 48 8B 41 08 48 89 44 24 ??");
+        }
+        if (selSites.size() == 1) {
+            out.selectLayerFuncRva = selSites.front();
+        }
+    }
+
+    if (!out.folderNewTokenRva && !seenFolderCmdNames.empty()) {
+        std::string joined;
+        for (size_t i = 0; i < seenFolderCmdNames.size(); ++i) {
+            if (i > 0) joined += ", ";
+            joined += seenFolderCmdNames[i];
+        }
+        log << "folder-related tokens seen: " << joined << "; ";
+    }
+
+    outLog = log.str();
+    return true;
+}
+
+CspLiveRenderLayer& CspLiveRenderLayer::instance() {
+    static CspLiveRenderLayer inst;
+    return inst;
+}
+
 bool CspLiveRenderLayer::initializeInCurrentProcess() {
-    if (supported_.load()) return true;
+    if (supported_.load(std::memory_order_acquire)) return true;
 
     HMODULE hostMod = GetModuleHandleW(nullptr);
     if (!hostMod) return false;
@@ -298,31 +599,25 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
     const auto& excDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
     if (!textRva || !excDir.VirtualAddress) return false;
 
-    // Scan live memory first; if another mod (e.g. CSPMOD 3.0.1 on CSP 5.1.5+) already hooked functions in RAM,
+    // Scan live memory first; if another mod (e.g. CSPMOD 3.x) patched any target in RAM,
     // fall back seamlessly to scanning the clean unpatched PE image on disk so all RVAs resolve 100%!
-    const uint8_t* scanBase = base;
-    uint32_t scanSize = imageSize;
-    std::vector<uint8_t> cleanDiskImage;
-
-    Json::Value entries;
-    std::ostringstream log;
-    bool located = CustomAdjustmentLayer::Locate(scanBase, scanSize, textRva, textSize,
-                                                 excDir.VirtualAddress, excDir.Size, entries, log);
+    CspBootstrapResult res{};
+    std::string scanLog;
+    bool located = scanPeImage(base, imageSize, textRva, textSize,
+                               excDir.VirtualAddress, excDir.Size, res, scanLog);
     if (!located) {
-        writeLiveLog("Live RAM Locate() did not match (" + log.str() + ") — trying clean on-disk PE scan (CSPMOD compat)...");
+        writeLiveLog("Live RAM scanPeImage() did not match (" + scanLog + ") — trying clean on-disk PE scan...");
+        std::vector<uint8_t> cleanDiskImage;
         if (buildCleanPeImageFromDisk(cleanDiskImage, imageSize)) {
-            entries = Json::Value();
-            std::ostringstream diskLog;
-            located = CustomAdjustmentLayer::Locate(cleanDiskImage.data(),
-                                                    static_cast<uint32_t>(cleanDiskImage.size()),
-                                                    textRva, textSize,
-                                                    excDir.VirtualAddress, excDir.Size, entries, diskLog);
+            std::string diskLog;
+            located = scanPeImage(cleanDiskImage.data(),
+                                  static_cast<uint32_t>(cleanDiskImage.size()),
+                                  textRva, textSize,
+                                  excDir.VirtualAddress, excDir.Size, res, diskLog);
             if (located) {
-                scanBase = cleanDiskImage.data();
-                scanSize = static_cast<uint32_t>(cleanDiskImage.size());
-                writeLiveLog("Clean on-disk PE Locate() SUCCEEDED (zero conflict with CSPMOD 3.x)!");
+                writeLiveLog("Clean on-disk PE scanPeImage() SUCCEEDED!");
             } else {
-                writeLiveLog("On-disk PE Locate() also failed: " + diskLog.str());
+                writeLiveLog("On-disk PE scanPeImage() also failed: " + diskLog);
                 return false;
             }
         } else {
@@ -331,209 +626,73 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
         }
     }
 
-    auto addr = [&](const char* key) -> uintptr_t {
-        return reinterpret_cast<uintptr_t>(base) + static_cast<uintptr_t>(entries[key].asUInt64());
+    const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(base);
+    auto ptrOf = [&](uint32_t rva) -> uintptr_t {
+        return rva ? (baseAddr + static_cast<uintptr_t>(rva)) : 0;
     };
 
-    commandToken_     = reinterpret_cast<const void*>(addr("CustomAdjustment_CommandToken"));
-    lookupCommand_    = reinterpret_cast<LookupFn>(addr("CustomAdjustment_CommandLookup"));
-    dispatchCommand_  = reinterpret_cast<DispatchFn>(addr("CustomAdjustment_CommandDispatch"));
-    setRender_        = reinterpret_cast<SetRenderFn>(addr("CustomAdjustment_SetRender"));
-    renderRows_       = reinterpret_cast<RenderRowsFn>(addr("CustomAdjustment_RenderRows"));
-    getFormat_        = reinterpret_cast<GetFormatFn>(addr("CustomAdjustment_GetFormat"));
-    getLayer_         = reinterpret_cast<GetLayerFn>(addr("CustomAdjustment_GetLayer"));
-    getLayerProperty_ = reinterpret_cast<GetLayerPropFn>(addr("CustomAdjustment_GetLayerProperty"));
-    notifyChange_     = reinterpret_cast<NotifyChangeFn>(addr("CustomAdjustment_NotifyChange"));
-    controllerRoot_   = reinterpret_cast<const void*>(addr("CustomAdjustment_ControllerRoot"));
+    using LookupFn   = uint32_t(*)(const void*);
+    using DispatchFn = int(*)(uint32_t);
 
-    CspDirectRasterBridge::instance().initCspPointers(
-        controllerRoot_,
-        reinterpret_cast<CspDirectRasterBridge::GetLayerFn>(getLayer_),
-        reinterpret_cast<CspDirectRasterBridge::NotifyChangeFn>(notifyChange_));
-    if (entries["CustomAdjustment_SubmitUndo"].asUInt64() != 0) {
+    const auto lookupFn       = reinterpret_cast<LookupFn>(ptrOf(res.commandLookupRva));
+    const auto dispatchFn     = reinterpret_cast<DispatchFn>(ptrOf(res.commandDispatchRva));
+    const auto getLayerFn     = reinterpret_cast<CspDirectRasterBridge::GetLayerFn>(ptrOf(res.getLayerRva));
+    const auto notifyChangeFn = reinterpret_cast<CspDirectRasterBridge::NotifyChangeFn>(ptrOf(res.notifyChangeRva));
+    const auto controllerRoot = reinterpret_cast<const void*>(ptrOf(res.controllerRootRva));
+
+    if (res.layerLayoutLearned) {
+        CspNativeBridge::instance().setLayerLayoutOffsets(res.layerLayout);
+        std::ostringstream lo;
+        lo << "Learned LayerObject layout offsets: folder=+0x" << std::hex << res.layerLayout.folderFlagsOffset
+           << " parent=+0x" << res.layerLayout.parentPtrOffset << "/+0x" << res.layerLayout.parentCtrlOffset
+           << " children=+0x" << res.layerLayout.childrenBeginOffset << "/+0x" << res.layerLayout.childrenEndOffset;
+        writeLiveLog(lo.str());
+    }
+
+    CspDirectRasterBridge::instance().initCspPointers(controllerRoot, getLayerFn, notifyChangeFn);
+    if (res.submitUndoRva) {
         CspDirectRasterBridge::instance().initUndoSuppressor(
-            reinterpret_cast<void*>(addr("CustomAdjustment_SubmitUndo")));
+            reinterpret_cast<void*>(ptrOf(res.submitUndoRva)));
     }
 
-    // Dynamically locate CSP's built-in command tokens ("layerrasternew", "layerfoldernew", "layerdelete", "layerorderup/down", "layerselectup/down")
-    // so native layer & folder create/delete/reorder/select work across ANY CSP 2.x/3.x/4.x/5.x version!
-    const void* rasterNewToken     = nullptr;
-    const void* folderNewToken     = nullptr;
-    const void* layerDeleteToken   = nullptr;
-    const void* layerMoveUpToken   = nullptr;
-    const void* layerMoveDnToken   = nullptr;
-    const void* layerSelectUpToken = nullptr;
-    const void* layerSelectDnToken = nullptr;
-    uintptr_t   dynamicSelectLayerFunc = 0;
-    std::vector<std::string> seenFolderCmdNames;
-    {
-        const auto* funcs = reinterpret_cast<const NativeCode::FunctionRange*>(scanBase + excDir.VirtualAddress);
-        const NativeCode::Code code(scanBase, scanSize, textRva, textSize, funcs,
-                                    excDir.Size / sizeof(NativeCode::FunctionRange));
-        auto matchesStr = [&](uint32_t at, const char* s) {
-            const size_t n = std::strlen(s);
-            return at && n < scanSize - at && scanBase[at + n] == 0 && std::memcmp(scanBase + at, s, n) == 0;
-        };
-        for (uint32_t at : code.Find("4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E9 ?? ?? ?? ??")) {
-            uint32_t strRva = code.Relative(at, 3, 7);
-            uint32_t tokRva = code.Relative(at + 14, 3, 7);
-            if (!strRva || !tokRva) continue;
-            const void* tokPtr = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(base) + tokRva);
-            if (!rasterNewToken && (matchesStr(strRva, "layerrasternew") || matchesStr(strRva, "newrasterlayer"))) {
-                rasterNewToken = tokPtr;
-                writeLiveLog("Located dynamic layerrasternew command token (zero CSPAddrTable dependency)!");
-            } else if (!folderNewToken && (matchesStr(strRva, "layerfoldernew") ||
-                                           matchesStr(strRva, "newlayerfolder") ||
-                                           matchesStr(strRva, "layernewfolder") ||
-                                           matchesStr(strRva, "layerfoldercreate") ||
-                                           matchesStr(strRva, "layerfoldermake"))) {
-                folderNewToken = tokPtr;
-                writeLiveLog("Located dynamic layerfoldernew command token!");
-            } else if (!layerDeleteToken && (matchesStr(strRva, "layerdelete") || matchesStr(strRva, "deletelayer"))) {
-                layerDeleteToken = tokPtr;
-                writeLiveLog("Located dynamic layerdelete command token!");
-            } else if (!layerMoveUpToken && (matchesStr(strRva, "layerorderup") || matchesStr(strRva, "layermoveup"))) {
-                layerMoveUpToken = tokPtr;
-                writeLiveLog("Located dynamic layerorderup command token!");
-            } else if (!layerMoveDnToken && (matchesStr(strRva, "layerorderdown") || matchesStr(strRva, "layermovedown"))) {
-                layerMoveDnToken = tokPtr;
-                writeLiveLog("Located dynamic layerorderdown command token!");
-            } else if (!layerSelectUpToken && (matchesStr(strRva, "layerselectupperlayer") ||
-                                               matchesStr(strRva, "layerselectupper") ||
-                                               matchesStr(strRva, "layerselectup") ||
-                                               matchesStr(strRva, "selectupperlayer") ||
-                                               matchesStr(strRva, "layerup"))) {
-                layerSelectUpToken = tokPtr;
-                writeLiveLog("Located dynamic layer-select-up command token!");
-            } else if (!layerSelectDnToken && (matchesStr(strRva, "layerselectlowerlayer") ||
-                                               matchesStr(strRva, "layerselectlower") ||
-                                               matchesStr(strRva, "layerselectdown") ||
-                                               matchesStr(strRva, "selectlowerlayer") ||
-                                               matchesStr(strRva, "layerdown"))) {
-                layerSelectDnToken = tokPtr;
-                writeLiveLog("Located dynamic layer-select-down command token!");
-            }
-            if (!folderNewToken && seenFolderCmdNames.size() < 12 && strRva < scanSize) {
-                const char* sPtr = reinterpret_cast<const char*>(scanBase + strRva);
-                size_t maxLen = std::min<size_t>(64, scanSize - strRva);
-                size_t slen = 0;
-                while (slen < maxLen && sPtr[slen] >= 0x20 && sPtr[slen] < 0x7F) ++slen;
-                if (slen >= 6 && slen < maxLen && sPtr[slen] == 0) {
-                    std::string cmdStr(sPtr, slen);
-                    if (cmdStr.find("folder") != std::string::npos || cmdStr.find("Folder") != std::string::npos) {
-                        seenFolderCmdNames.push_back(std::move(cmdStr));
-                    }
-                }
-            }
-        }
-        if (!folderNewToken && !seenFolderCmdNames.empty()) {
-            std::string joined;
-            for (size_t i = 0; i < seenFolderCmdNames.size(); ++i) {
-                if (i > 0) joined += ", ";
-                joined += seenFolderCmdNames[i];
-            }
-            writeLiveLog("Dynamic layerfoldernew not matched directly; folder-related tokens seen: " + joined);
-        }
+    if (res.rasterNewTokenRva)     writeLiveLog("Located dynamic layerrasternew command token!");
+    if (res.folderNewTokenRva)     writeLiveLog("Located dynamic layerfoldernew command token!");
+    if (res.layerDeleteTokenRva)   writeLiveLog("Located dynamic layerdelete command token!");
+    if (res.layerMoveUpTokenRva)   writeLiveLog("Located dynamic layerorderup command token!");
+    if (res.layerMoveDnTokenRva)   writeLiveLog("Located dynamic layerorderdown command token!");
+    if (res.layerSelectUpTokenRva) writeLiveLog("Located dynamic layer-select-up command token!");
+    if (res.layerSelectDnTokenRva) writeLiveLog("Located dynamic layer-select-down command token!");
 
-        // Also locate hook-free CSP Viewport Transform functions (GetViewFromDoc, GetViewRect, WindowPosToCanvasPos)
-        // from the Navigator rect-update function (scans clean PE on disk if CSPMOD patched live RAM -> 0 conflict!).
-        const auto vpSites = code.Find(
-            "66 0F 73 D8 08 66 48 0F 7E C1 48 85 C9 74 07 8B C3 F0 0F C1 41 08 "
-            "4C 8D 85 ?? ?? ?? ?? 48 8D 55 ?? 48 8D 4D ?? "
-            "E8 ?? ?? ?? ?? "
-            "0F 10 00 F2 0F 11 87 A0 02 00 00 66 0F 15 C0 F2 0F 11 87 A8 02 00 00");
-        if (vpSites.size() == 1) {
-            const uint32_t site = vpSites.front();
-            const uint32_t winToCanvasRva = code.Call(site + 37);
-            const auto navFn = code.Containing(site);
-            uint32_t getViewFromDocRva = 0;
-            uint32_t getViewRectRva    = 0;
-            if (navFn.begin && navFn.begin < site) {
-                const auto pairs = code.Find(
-                    "E8 ?? ?? ?? ?? 90 48 8D 95 ?? ?? ?? ?? 48 8B 4C 24 ?? E8 ?? ?? ?? ?? 33 D2",
-                    navFn.begin, site);
-                if (pairs.size() == 1) {
-                    getViewFromDocRva = code.Call(pairs.front());
-                    getViewRectRva    = code.Call(pairs.front() + 18);
-                }
-            }
-            if (winToCanvasRva && getViewFromDocRva && getViewRectRva) {
-                // Also locate PWShelfT<PWCanvasModel>::GetControllerForItem + activeCanvasItem offset
-                uint32_t getCtrlForItemRva = 0;
-                uint32_t activeItemOff     = 0x318;
-                const auto ctrlSites = code.Find(
-                    "48 8B 83 ?? ?? 00 00 45 33 ED 48 85 C0 0F 84 ?? ?? ?? ?? "
-                    "48 89 45 ?? 48 8B 8B ?? ?? 00 00 48 89 4D ?? "
-                    "48 85 C9 74 07 8B C6 F0 0F C1 41 08 "
-                    "4C 8D 45 ?? 48 8D 54 24 ?? 48 8B CB E8 ?? ?? ?? ?? 90");
-                if (ctrlSites.size() == 1) {
-                    const uint32_t ch = ctrlSites.front();
-                    std::memcpy(&activeItemOff, scanBase + ch + 3, sizeof(activeItemOff));
-                    getCtrlForItemRva = code.Call(ch + 58);
-                }
-
-                CspDirectRasterBridge::instance().initViewportBridge(
-                    reinterpret_cast<CspDirectRasterBridge::GetViewFromDocFn>(
-                        reinterpret_cast<uintptr_t>(base) + getViewFromDocRva),
-                    reinterpret_cast<CspDirectRasterBridge::GetViewRectFn>(
-                        reinterpret_cast<uintptr_t>(base) + getViewRectRva),
-                    reinterpret_cast<CspDirectRasterBridge::WindowPosToCanvasPosFn>(
-                        reinterpret_cast<uintptr_t>(base) + winToCanvasRva),
-                    getCtrlForItemRva
-                        ? reinterpret_cast<CspDirectRasterBridge::GetControllerForItemFn>(
-                              reinterpret_cast<uintptr_t>(base) + getCtrlForItemRva)
-                        : nullptr,
-                    activeItemOff);
-                std::ostringstream vpOss;
-                vpOss << "Located hook-free Viewport Bridge RVAs: GetView=0x" << std::hex << getViewFromDocRva
-                      << " GetViewRect=0x" << getViewRectRva
-                      << " WinToCanvas=0x" << winToCanvasRva
-                      << " GetCtrl=0x" << getCtrlForItemRva
-                      << " itemOff=+0x" << activeItemOff;
-                writeLiveLog(vpOss.str());
-            } else {
-                writeLiveLog("Viewport Bridge partial match (WinToCanvas/GetView/GetViewRect missing)");
-            }
-        } else {
-            writeLiveLog("Viewport Bridge AOB not matched on this CSP build (falling back to estimated viewport)");
-        }
-
-        // Dynamically locate CSP's O(1) native LayerObject_SelectThisLayer_Func across CSP 2.x/3.x/4.x/5.x
-        // (eliminates any dependency on CSPAddrTable.json for instant, flicker-free, collapsed-folder-safe layer selection!)
-        auto selSites = code.Find(
-            "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 "
-            "48 8D AC 24 E0 FE FF FF 48 81 EC 20 02 00 00 "
-            "48 8B 05 ?? ?? ?? ?? "
-            "48 33 C4 48 89 85 10 01 00 00 "
-            "44 89 4C 24 28 41 8B D8 4C 8B F2 4C 8B F9 "
-            "48 89 4C 24 60 48 89 54 24 68 "
-            "48 8B 01 48 89 44 24 30 48 8B 49 08 48 89 4C 24 38");
-        if (selSites.size() != 1) {
-            // Relaxed frame-offset variant (still requires unique single match for 100% safety!)
-            selSites = code.Find(
-                "48 89 5C 24 ?? 55 56 57 41 54 41 55 41 56 41 57 "
-                "48 8D AC 24 ?? ?? FF FF 48 81 EC ?? ?? 00 00 "
-                "48 8B 05 ?? ?? ?? ?? "
-                "48 33 C4 48 89 85 ?? ?? 00 00 "
-                "44 89 4C 24 ?? 41 8B D8 4C 8B F2 4C 8B F9 "
-                "48 89 4C 24 ?? 48 89 54 24 ?? "
-                "48 8B 01 48 89 44 24 ?? 48 8B 49 08 48 89 4C 24 ??");
-        }
-        if (selSites.size() == 1) {
-            const uint32_t selRva = selSites.front();
-            dynamicSelectLayerFunc = reinterpret_cast<uintptr_t>(base) + selRva;
-            std::ostringstream selOss;
-            selOss << "Located dynamic SelectThisLayer_Func via AOB! RVA=0x" << std::hex << selRva;
-            writeLiveLog(selOss.str());
-        } else {
-            writeLiveLog("SelectThisLayer_Func AOB matches=" + std::to_string(selSites.size()) +
-                         " (will use CSPAddrTable or command-walk fallback)");
-        }
+    if (res.winToCanvasRva && res.getViewFromDocRva && res.getViewRectRva) {
+        CspDirectRasterBridge::instance().initViewportBridge(
+            reinterpret_cast<CspDirectRasterBridge::GetViewFromDocFn>(ptrOf(res.getViewFromDocRva)),
+            reinterpret_cast<CspDirectRasterBridge::GetViewRectFn>(ptrOf(res.getViewRectRva)),
+            reinterpret_cast<CspDirectRasterBridge::WindowPosToCanvasPosFn>(ptrOf(res.winToCanvasRva)),
+            res.getCtrlForItemRva
+                ? reinterpret_cast<CspDirectRasterBridge::GetControllerForItemFn>(ptrOf(res.getCtrlForItemRva))
+                : nullptr,
+            res.activeItemOffset);
+        std::ostringstream vpOss;
+        vpOss << "Located hook-free Viewport Bridge RVAs: GetView=0x" << std::hex << res.getViewFromDocRva
+              << " GetViewRect=0x" << res.getViewRectRva
+              << " WinToCanvas=0x" << res.winToCanvasRva
+              << " GetCtrl=0x" << res.getCtrlForItemRva
+              << " itemOff=+0x" << res.activeItemOffset;
+        writeLiveLog(vpOss.str());
+    } else {
+        writeLiveLog("Viewport Bridge AOB not matched on this CSP build (falling back to estimated viewport)");
     }
 
-    auto lookupFn   = lookupCommand_;
-    auto dispatchFn = dispatchCommand_;
-    auto makeCmdFn  = [lookupFn, dispatchFn](const void* tok) -> std::function<bool()> {
+    if (res.selectLayerFuncRva) {
+        std::ostringstream selOss;
+        selOss << "Located dynamic SelectThisLayer_Func via AOB! RVA=0x" << std::hex << res.selectLayerFuncRva;
+        writeLiveLog(selOss.str());
+    } else {
+        writeLiveLog("SelectThisLayer_Func AOB not matched (will use CSPAddrTable or command-walk fallback)");
+    }
+
+    auto makeCmdFn = [lookupFn, dispatchFn, &ptrOf](uint32_t tokRva) -> std::function<bool()> {
+        const void* tok = reinterpret_cast<const void*>(ptrOf(tokRva));
         if (!tok || !lookupFn || !dispatchFn) return nullptr;
         return [tok, lookupFn, dispatchFn]() -> bool {
             uint32_t cmd = lookupFn(tok);
@@ -543,382 +702,32 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
         };
     };
     CspNativeBridge::instance().setDynamicFallbacks(
-        reinterpret_cast<uintptr_t>(controllerRoot_),
-        makeCmdFn(rasterNewToken),
-        makeCmdFn(layerDeleteToken),
-        makeCmdFn(layerMoveUpToken),
-        makeCmdFn(layerMoveDnToken),
-        makeCmdFn(layerSelectUpToken),
-        makeCmdFn(layerSelectDnToken),
-        makeCmdFn(folderNewToken),
-        dynamicSelectLayerFunc);
+        ptrOf(res.controllerRootRva),
+        makeCmdFn(res.rasterNewTokenRva),
+        makeCmdFn(res.layerDeleteTokenRva),
+        makeCmdFn(res.layerMoveUpTokenRva),
+        makeCmdFn(res.layerMoveDnTokenRva),
+        makeCmdFn(res.layerSelectUpTokenRva),
+        makeCmdFn(res.layerSelectDnTokenRva),
+        makeCmdFn(res.folderNewTokenRva),
+        ptrOf(res.selectLayerFuncRva));
 
-    // Also locate CSP's native LayerName field & string resize allocator (multi-version safe!)
-    // Pass `entries` directly because LocateNativeMenu cross-checks CustomAdjustment_CommandToken!
-    std::ostringstream menuLog;
-    if (CustomAdjustmentLayer::LocateNativeMenu(scanBase, scanSize, textRva, textSize,
-                                                excDir.VirtualAddress, excDir.Size, entries, menuLog)) {
-        const uint64_t resizeRva = entries["CustomAdjustment_MenuResizeLabel"].asUInt64();
-        const uint64_t siteRva   = entries["CustomAdjustment_LayerNameSite"].asUInt64();
-        const uint64_t vtRva     = entries["CustomAdjustment_LayerNameVtable"].asUInt64();
-        if (resizeRva && siteRva && vtRva) {
-            int32_t disp = 0;
-            std::memcpy(&disp, scanBase + siteRva + 3, sizeof(disp));
-            if (disp > 0 && (disp % sizeof(void*)) == 0) {
-                CspDirectRasterBridge::instance().initLayerNaming(
-                    reinterpret_cast<CspDirectRasterBridge::MenuResizeLabelFn>(
-                        reinterpret_cast<uintptr_t>(base) + resizeRva),
-                    static_cast<uint32_t>(disp),
-                    reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(base) + vtRva));
-            }
-        }
+    if (res.menuResizeLabelRva && res.layerNameOffset && res.layerNameVtableRva) {
+        CspDirectRasterBridge::instance().initLayerNaming(
+            reinterpret_cast<CspDirectRasterBridge::MenuResizeLabelFn>(ptrOf(res.menuResizeLabelRva)),
+            res.layerNameOffset,
+            reinterpret_cast<const void*>(ptrOf(res.layerNameVtableRva)));
     } else {
-        writeLiveLog("LocateNativeMenu skipped: " + menuLog.str());
+        writeLiveLog("Native layer naming skipped (partial match)");
     }
 
-    supported_.store(true);
-    writeLiveLog("Hook-free RenderRows + NotifyChange Live Sync Layer READY (zero CSPMOD conflict)!");
+    supported_.store(true, std::memory_order_release);
+    writeLiveLog("Native CSP Multi-Layer Direct Sync Bootstrap READY!");
     return true;
 }
 
 void CspLiveRenderLayer::shutdown() {
-    resetSession();
-    supported_.store(false);
-}
-
-void CspLiveRenderLayer::resetSession() {
-    hasLayer_.store(false);
-    g_fullResSrcOff.store(0, std::memory_order_relaxed);
-    g_navCandMask.store(0, std::memory_order_relaxed);
-    g_fullCandMask.store(0, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(sessionMutex_);
-        Release(activeLayer_);
-        Release(activeController_);
-        activeLayer_ = {};
-        activeController_ = {};
-    }
-    std::atomic_store(&remoteFrame_, std::shared_ptr<const RemoteFrame>{});
-    {
-        std::lock_guard<std::mutex> lock(localBufMutex_);
-        localObservedRGBA_.clear();
-        localLastPushedRGBA_.clear();
-        dirtyTileFlags_.clear();
-        localW_ = localH_ = tilesX_ = tilesY_ = 0;
-        localHasDirtyPixels_.store(false);
-    }
-}
-
-bool CspLiveRenderLayer::createCollabLayerOnMainThread(uint16_t canvasW, uint16_t canvasH) {
-    if (!supported_.load() || !lookupCommand_ || !dispatchCommand_) return false;
-
-    {
-        std::lock_guard<std::mutex> lock(localBufMutex_);
-        localW_ = canvasW;
-        localH_ = canvasH;
-        tilesX_ = static_cast<uint16_t>((canvasW + kTileSize - 1) / kTileSize);
-        tilesY_ = static_cast<uint16_t>((canvasH + kTileSize - 1) / kTileSize);
-        const size_t bytes = static_cast<size_t>(canvasW) * canvasH * 4;
-        localObservedRGBA_.assign(bytes, 0);
-        localLastPushedRGBA_.assign(bytes, 0);
-        dirtyTileFlags_.assign(static_cast<size_t>(tilesX_) * tilesY_, 0);
-        localHasDirtyPixels_.store(false);
-    }
-
-    if (hasLayer_.load()) {
-        // Already have a live collab layer in this CSP document!
-        return true;
-    }
-
-    uint32_t cmd = lookupCommand_(commandToken_);
-    if (!cmd) {
-        writeLiveLog("createCollabLayerOnMainThread: lookupCommand returned 0");
-        return false;
-    }
-
-    // Remember user's current drawing layer so we re-select it right after creating the collab layer!
-    NativeCspLayerInfo prevDrawingLayer;
-    bool hadPrevLayer = CspNativeBridge::instance().isReady() &&
-                        CspNativeBridge::instance().getCurrentLayer(prevDrawingLayer);
-
-    // 1. Create a native adjustment layer via CSP's own command dispatcher
-    dispatchCommand_(cmd);
-
-    // 2. Immediately fetch the newly created active layer & its filter property (700),
-    //    and replace its render callback directly with our CollabRender (zero Factory hook!)
-    void* ctrlObj = nullptr;
-    void* ctrlRef = nullptr;
-    if (!readController(controllerRoot_, ctrlObj, ctrlRef)) {
-        writeLiveLog("createCollabLayerOnMainThread: readController failed");
-        return false;
-    }
-
-    SharedInfo ctrl{static_cast<uint8_t*>(ctrlObj), ctrlRef};
-    Retain(ctrl);
-    SharedInfo layer{};
-    getLayer_(ctrl.object, &layer);
-    if (!layer.object || !layer.control) {
-        Release(ctrl);
-        writeLiveLog("createCollabLayerOnMainThread: getLayer returned null");
-        return false;
-    }
-
-    SharedInfo info{};
-    getLayerProperty_(layer.object, kFilterLayerProperty, &info);
-    if (!info.object || !info.control) {
-        Release(layer);
-        Release(ctrl);
-        writeLiveLog("createCollabLayerOnMainThread: getLayerProperty(700) returned null");
-        return false;
-    }
-
-    static const CallableTable<decltype(&CollabRender)> renderer{nullptr, CollabRender};
-    Callable ren{reinterpret_cast<uintptr_t>(&renderer) | 1u};
-    setRender_(info.object, &ren);
-    Release(info);
-
-    {
-        std::lock_guard<std::mutex> lock(sessionMutex_);
-        Release(activeLayer_);
-        Release(activeController_);
-        activeController_ = ctrl;
-        activeLayer_      = layer;
-        hasLayer_.store(true);
-    }
-
-    // 3. Trigger immediate NotifyChange so the layer switches from Invert -> Live Collab immediately!
-    triggerNotifyChangeOnMainThread();
-
-    // 4. Re-select the user's drawing layer underneath so they can keep painting immediately!
-    if (hadPrevLayer) {
-        CspNativeBridge::instance().selectNativeLayer(prevDrawingLayer, true);
-    }
-
-    // 5. Schedule delayed NotifyChange pulses after CSP finishes its initial tile pass
-    //    so the user NEVER sees an inverted canvas or has to toggle the eye icon manually!
-    std::thread([]() {
-        for (int delayMs : {150, 300}) {
-            Sleep(delayMs);
-            if (!CspLiveRenderLayer::instance().hasActiveCollabLayer()) break;
-            CspProcessBridge::instance().runOnCspMainThread([]() {
-                CspLiveRenderLayer::instance().triggerNotifyChangeOnMainThread();
-            });
-        }
-    }).detach();
-
-    writeLiveLog("Created & bound 60fps Live Collab Render Layer (hook-free)!");
-    return true;
-}
-
-void CspLiveRenderLayer::updateRemoteFrame(uint16_t w, uint16_t h, std::vector<uint8_t> remoteRGBA) {
-    auto frame = std::make_shared<RemoteFrame>();
-    frame->width  = w;
-    frame->height = h;
-    frame->rgba   = std::move(remoteRGBA);
-    std::atomic_store(&remoteFrame_, std::shared_ptr<const RemoteFrame>(std::move(frame)));
-
-    if (hasLayer_.load()) {
-        CspProcessBridge::instance().runOnCspMainThread([]() {
-            CspLiveRenderLayer::instance().triggerNotifyChangeOnMainThread();
-        });
-    }
-}
-
-void CspLiveRenderLayer::triggerNotifyChangeOnMainThread() {
-    SharedInfo ownerArg{};
-    SharedInfo layerArg{};
-    {
-        std::lock_guard<std::mutex> lock(sessionMutex_);
-        if (!activeController_.object || !activeLayer_.object) return;
-        ownerArg = activeController_;
-        layerArg = activeLayer_;
-        Retain(ownerArg);
-        Retain(layerArg);
-    }
-    notifyChange_(&ownerArg, &layerArg);
-}
-
-std::vector<TilePatchCmd> CspLiveRenderLayer::flushDirtyLocalTiles(uint32_t targetLayerId) {
-    std::vector<TilePatchCmd> patches;
-    if (!localHasDirtyPixels_.exchange(false, std::memory_order_acq_rel)) return patches;
-
-    std::lock_guard<std::mutex> lock(localBufMutex_);
-    if (localW_ == 0 || localH_ == 0 ||
-        localObservedRGBA_.size() != localLastPushedRGBA_.size() ||
-        dirtyTileFlags_.size() != static_cast<size_t>(tilesX_) * tilesY_) {
-        return patches;
-    }
-
-    // O(tiles) scan (~1KB instead of 16MB!) — only inspect tiles actually touched by RenderRow!
-    for (uint16_t gy = 0; gy < tilesY_; ++gy) {
-        const uint16_t ty = static_cast<uint16_t>(gy * kTileSize);
-        const uint16_t th = static_cast<uint16_t>(std::min<int>(kTileSize, localH_ - ty));
-        for (uint16_t gx = 0; gx < tilesX_; ++gx) {
-            uint8_t& flag = dirtyTileFlags_[static_cast<size_t>(gy) * tilesX_ + gx];
-            if (!flag) continue;
-            flag = 0;
-
-            const uint16_t tx = static_cast<uint16_t>(gx * kTileSize);
-            const uint16_t tw = static_cast<uint16_t>(std::min<int>(kTileSize, localW_ - tx));
-            bool dirty = false;
-            for (uint16_t r = 0; r < th && !dirty; ++r) {
-                const size_t off = (static_cast<size_t>(ty + r) * localW_ + tx) * 4;
-                if (std::memcmp(localObservedRGBA_.data() + off,
-                                localLastPushedRGBA_.data() + off,
-                                static_cast<size_t>(tw) * 4) != 0) {
-                    dirty = true;
-                }
-            }
-            if (dirty) {
-                std::vector<uint8_t> tileBuf(static_cast<size_t>(tw) * th * 4);
-                for (uint16_t r = 0; r < th; ++r) {
-                    const size_t off = (static_cast<size_t>(ty + r) * localW_ + tx) * 4;
-                    std::memcpy(tileBuf.data() + static_cast<size_t>(r) * tw * 4,
-                                localObservedRGBA_.data() + off,
-                                static_cast<size_t>(tw) * 4);
-                    std::memcpy(localLastPushedRGBA_.data() + off,
-                                localObservedRGBA_.data() + off,
-                                static_cast<size_t>(tw) * 4);
-                }
-                TilePatchCmd cmd;
-                cmd.layerId = targetLayerId;
-                cmd.x = tx; cmd.y = ty; cmd.w = tw; cmd.h = th;
-                cmd.rleRGBA = rleEncodeRGBA(tileBuf.data(), static_cast<size_t>(tw) * th);
-                patches.push_back(std::move(cmd));
-            }
-        }
-    }
-    return patches;
-}
-
-int CspLiveRenderLayer::CollabRender(const void*, uint8_t*, void* destination, const void* region, void* source) {
-    auto& self = CspLiveRenderLayer::instance();
-    const int fmt = self.getFormat_(destination);
-    if (fmt != 1 && fmt != 2) return 0;
-
-    // Detect exact mipmap resolution (mipW, mipH) with zero-syscall SEH!
-    int mipW = static_cast<int>(self.localW_);
-    int mipH = static_cast<int>(self.localH_);
-    bool isFullRes = true;
-    uintptr_t srcOffPtr = 0;
-    bool wantNavDump = false, wantFullDump = false;
-    int32_t dumpWords[40]{};
-    int learnedOff = -1;
-    safeReadSrcOffDims(source, region, static_cast<int>(self.localW_), static_cast<int>(self.localH_),
-                       mipW, mipH, isFullRes, srcOffPtr, wantNavDump, wantFullDump, dumpWords, learnedOff);
-    if (learnedOff >= 0 && !g_loggedDimLearn.exchange(true)) {
-        writeLiveLog("Cross-verified srcOff mipmap dim offset: +" + std::to_string(learnedOff));
-    }
-
-    static const CallableTable<decltype(&CollabRenderRow)> rowTable{nullptr, CollabRenderRow};
-    auto rf = std::atomic_load(&self.remoteFrame_);
-
-    LiveRowContext ctx{};
-    ctx.source    = source;
-    ctx.isFullRes = isFullRes;
-    ctx.scaleX    = (mipW > 0 && self.localW_ > 0) ? (static_cast<float>(self.localW_) / static_cast<float>(mipW)) : 1.0f;
-    ctx.scaleY    = (mipH > 0 && self.localH_ > 0) ? (static_cast<float>(self.localH_) / static_cast<float>(mipH)) : 1.0f;
-    if (rf && !rf->rgba.empty()) {
-        ctx.remoteFrameHolder = rf;
-        ctx.remoteRGBA        = rf->rgba.data();
-        ctx.remoteW           = rf->width;
-        ctx.remoteH           = rf->height;
-    }
-
-    auto* ctxPtr = &ctx;
-    Callable row{reinterpret_cast<uintptr_t>(&rowTable) | 1u};
-    std::memcpy(row.data, &ctxPtr, sizeof(ctxPtr));
-    return self.renderRows_(destination, region, source, &row);
-}
-
-void CspLiveRenderLayer::CollabRenderRow(const void* closure, const void* layoutPtr, uint8_t* destination,
-                                         const void* /*destAux*/, const uint8_t* source, const uint8_t* alpha) {
-    auto& ctx = **static_cast<LiveRowContext* const*>(closure);
-    const auto& layout = *static_cast<const RowLayout*>(layoutPtr);
-    if (!destination || !source || layout.width <= 0) return;
-
-    // Extract exact (x, y) origin of this tile in current mipmap coordinates
-    int origin[2]{0, 0};
-    std::memcpy(origin, static_cast<const uint8_t*>(ctx.source) + 0x40, sizeof(origin));
-    if (ctx.first || ctx.x != origin[0] || ctx.y != origin[1]) {
-        ctx.x      = origin[0];
-        ctx.y      = origin[1];
-        ctx.rowIdx = 0;
-        ctx.first  = false;
-    }
-    const int y  = ctx.y + ctx.rowIdx++;
-    const int x0 = ctx.x;
-
-    auto& self = CspLiveRenderLayer::instance();
-    const int maxW = static_cast<int>(self.localW_);
-    const int maxH = static_cast<int>(self.localH_);
-    const bool doCapture = (ctx.isFullRes && y >= 0 && y < maxH && maxW > 0 &&
-                            !self.localObservedRGBA_.empty() && !self.dirtyTileFlags_.empty());
-
-    uint8_t* obsRow     = doCapture ? (self.localObservedRGBA_.data() + static_cast<size_t>(y) * maxW * 4) : nullptr;
-    uint8_t* tileFlagRow = doCapture ? (self.dirtyTileFlags_.data() + static_cast<size_t>(y >> 6) * self.tilesX_) : nullptr;
-    bool rowDirty = false;
-
-    const int ry = ctx.isFullRes ? y : static_cast<int>(static_cast<float>(y) * ctx.scaleY);
-    const bool hasRemote = (ctx.remoteRGBA != nullptr && ry >= 0 && ry < static_cast<int>(ctx.remoteH));
-    const uint8_t* remoteRow = hasRemote ? (ctx.remoteRGBA + static_cast<size_t>(ry) * ctx.remoteW * 4) : nullptr;
-
-    const ptrdiff_t sStride = layout.sourceStride;
-    const ptrdiff_t dStride = layout.destinationStride;
-    const ptrdiff_t aStride = layout.alphaStride;
-
-    for (int i = 0; i < layout.width; ++i) {
-        const uint8_t* sp = source + static_cast<ptrdiff_t>(i) * sStride;
-        uint8_t*       dp = destination + static_cast<ptrdiff_t>(i) * dStride;
-        uint8_t b = sp[0], g = sp[1], r = sp[2];
-
-        // 1. Capture YOUR real CSP pixels (1:1 full-res only) & flag only the touched 64x64 tile!
-        if (doCapture) {
-            const int px = x0 + i;
-            if (static_cast<unsigned>(px) < static_cast<unsigned>(maxW)) {
-                uint8_t cr = r, cg = g, cb = b;
-                uint8_t ca = alpha ? alpha[static_cast<ptrdiff_t>(i) * aStride] : 255;
-                // Smooth white-paper keying (>=252 removes white paper + near-white anti-alias fringes)
-                if (cr >= 252 && cg >= 252 && cb >= 252) {
-                    cr = 0; cg = 0; cb = 0; ca = 0;
-                }
-                uint8_t* op = obsRow + static_cast<size_t>(px) * 4;
-                if (op[0] != cr || op[1] != cg || op[2] != cb || op[3] != ca) {
-                    op[0] = cr;
-                    op[1] = cg;
-                    op[2] = cb;
-                    op[3] = ca;
-                    tileFlagRow[px >> 6] = 1;
-                    rowDirty = true;
-                }
-            }
-        }
-
-        // 2. Composite TEAMMATES' live pixels mapped by (scaleX, scaleY) for exact zoom/rotation alignment
-        if (remoteRow) {
-            const int rx = ctx.isFullRes ? (x0 + i) : static_cast<int>(static_cast<float>(x0 + i) * ctx.scaleX);
-            if (static_cast<unsigned>(rx) < static_cast<unsigned>(ctx.remoteW)) {
-                const uint8_t* rp = remoteRow + static_cast<size_t>(rx) * 4;
-                const uint8_t ra = rp[3];
-                if (ra == 255) {
-                    r = rp[0]; g = rp[1]; b = rp[2];
-                } else if (ra > 0) {
-                    const uint32_t inv = 255 - ra;
-                    r = static_cast<uint8_t>((rp[0] * ra + r * inv + 127) / 255);
-                    g = static_cast<uint8_t>((rp[1] * ra + g * inv + 127) / 255);
-                    b = static_cast<uint8_t>((rp[2] * ra + b * inv + 127) / 255);
-                }
-            }
-        }
-
-        dp[0] = b;
-        dp[1] = g;
-        dp[2] = r;
-    }
-
-    if (rowDirty) {
-        self.localHasDirtyPixels_.store(true, std::memory_order_release);
-    }
+    supported_.store(false, std::memory_order_release);
 }
 
 } // namespace cspdp

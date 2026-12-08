@@ -97,10 +97,189 @@ bool ByteReader::readBytes(std::vector<uint8_t>& out, size_t len) {
 }
 
 // PackBits-style RLE over 32-bit RGBA pixels:
-// Control byte c:
-//   c < 128 : literal run of (c + 1) pixels
-//   c >= 128: repeat run of (c - 127) copies of the next 1 pixel
-std::vector<uint8_t> rleEncodeRGBA(const uint8_t* rgba, size_t pixelCount) {
+namespace {
+
+constexpr uint8_t kPzMagic0 = 0x80; // Never emitted as byte 0 by legacy pixel RLE (which emits 0x00..0x7F or 0x81..0xFF)
+constexpr uint8_t kPzMagic1 = 'P';
+constexpr uint8_t kPzMagic2 = 'Z';
+constexpr uint8_t kPzVer    = 0x01;
+
+inline uint32_t loadU32LE(const uint8_t* p) {
+    uint32_t v = 0;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+
+inline uint32_t lz4Hash4(const uint8_t* p) {
+    return (loadU32LE(p) * 2654435761u) >> 20; // 12-bit hash -> 4096 entries
+}
+
+void lz4BlockCompress(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out) {
+    constexpr size_t kMinMatch     = 4;
+    constexpr size_t kLastLiterals = 5;
+    constexpr size_t kMFLimit      = 12;
+
+    if (srcLen == 0) return;
+    if (srcLen < kMFLimit) {
+        const size_t litLen = srcLen;
+        if (litLen >= 15) {
+            out.push_back(0xF0);
+            size_t rem = litLen - 15;
+            while (rem >= 255) { out.push_back(255); rem -= 255; }
+            out.push_back(static_cast<uint8_t>(rem));
+        } else {
+            out.push_back(static_cast<uint8_t>(litLen << 4));
+        }
+        out.insert(out.end(), src, src + litLen);
+        return;
+    }
+
+    std::vector<uint32_t> table(4096, 0xFFFFFFFFu);
+    size_t ip     = 0;
+    size_t anchor = 0;
+    const size_t matchLimit = srcLen - kLastLiterals;
+    const size_t mfLimit    = srcLen - kMFLimit;
+
+    table[lz4Hash4(src)] = 0;
+    ip = 1;
+
+    while (ip <= mfLimit) {
+        size_t ref = 0;
+        bool found = false;
+        size_t step = 1;
+        size_t searchMatchNb = (1u << 6);
+
+        while (ip <= mfLimit) {
+            const uint32_t h = lz4Hash4(src + ip);
+            const uint32_t cand = table[h];
+            table[h] = static_cast<uint32_t>(ip);
+            if (cand != 0xFFFFFFFFu &&
+                ip > cand &&
+                (ip - cand) <= 65535u &&
+                loadU32LE(src + cand) == loadU32LE(src + ip)) {
+                ref = cand;
+                found = true;
+                break;
+            }
+            ip += step;
+            step = (searchMatchNb++ >> 6);
+        }
+        if (!found) break;
+
+        // Extend match backwards while anchor < ip and ref > 0
+        while (ip > anchor && ref > 0 && src[ip - 1] == src[ref - 1]) {
+            --ip;
+            --ref;
+        }
+
+        // Extend match forwards up to matchLimit
+        size_t matchLen = kMinMatch;
+        while (ip + matchLen < matchLimit && src[ref + matchLen] == src[ip + matchLen]) {
+            ++matchLen;
+        }
+
+        const size_t litLen     = ip - anchor;
+        const size_t matchExtra = matchLen - kMinMatch;
+        const uint8_t tokHi     = static_cast<uint8_t>(litLen >= 15 ? 15 : litLen);
+        const uint8_t tokLo     = static_cast<uint8_t>(matchExtra >= 15 ? 15 : matchExtra);
+        out.push_back(static_cast<uint8_t>((tokHi << 4) | tokLo));
+
+        if (litLen >= 15) {
+            size_t rem = litLen - 15;
+            while (rem >= 255) { out.push_back(255); rem -= 255; }
+            out.push_back(static_cast<uint8_t>(rem));
+        }
+        if (litLen > 0) {
+            out.insert(out.end(), src + anchor, src + anchor + litLen);
+        }
+
+        const uint16_t offset = static_cast<uint16_t>(ip - ref);
+        out.push_back(static_cast<uint8_t>(offset & 0xFFu));
+        out.push_back(static_cast<uint8_t>((offset >> 8) & 0xFFu));
+
+        if (matchExtra >= 15) {
+            size_t rem = matchExtra - 15;
+            while (rem >= 255) { out.push_back(255); rem -= 255; }
+            out.push_back(static_cast<uint8_t>(rem));
+        }
+
+        ip += matchLen;
+        anchor = ip;
+        if (ip <= mfLimit && ip >= 2) {
+            table[lz4Hash4(src + ip - 2)] = static_cast<uint32_t>(ip - 2);
+        }
+    }
+
+    // Emit final literal tail (standard LZ4 block trailer)
+    const size_t lastLit = srcLen - anchor;
+    if (lastLit >= 15) {
+        out.push_back(0xF0);
+        size_t rem = lastLit - 15;
+        while (rem >= 255) { out.push_back(255); rem -= 255; }
+        out.push_back(static_cast<uint8_t>(rem));
+    } else {
+        out.push_back(static_cast<uint8_t>(lastLit << 4));
+    }
+    if (lastLit > 0) {
+        out.insert(out.end(), src + anchor, src + srcLen);
+    }
+}
+
+bool lz4BlockDecompress(const uint8_t* src, size_t srcLen, uint8_t* dst, size_t dstLen) {
+    size_t ip = 0;
+    size_t op = 0;
+    while (ip < srcLen) {
+        const uint8_t token = src[ip++];
+        size_t litLen = static_cast<size_t>(token >> 4);
+        if (litLen == 15) {
+            uint8_t s = 0;
+            do {
+                if (ip >= srcLen) return false;
+                s = src[ip++];
+                litLen += s;
+                if (litLen > dstLen - op) return false;
+            } while (s == 255);
+        }
+        if (ip + litLen > srcLen || op + litLen > dstLen) return false;
+        if (litLen > 0) {
+            std::memcpy(dst + op, src + ip, litLen);
+            ip += litLen;
+            op += litLen;
+        }
+        if (ip == srcLen) break; // Valid end-of-block right after final literals
+
+        if (ip + 2 > srcLen) return false;
+        const size_t offset = static_cast<size_t>(src[ip]) | (static_cast<size_t>(src[ip + 1]) << 8);
+        ip += 2;
+        if (offset == 0 || offset > op) return false;
+
+        size_t matchLen = static_cast<size_t>(token & 0x0Fu) + 4u;
+        if ((token & 0x0Fu) == 15u) {
+            uint8_t s = 0;
+            do {
+                if (ip >= srcLen) return false;
+                s = src[ip++];
+                matchLen += s;
+                if (matchLen > dstLen - op) return false;
+            } while (s == 255);
+        }
+        if (op + matchLen > dstLen) return false;
+
+        const size_t matchSrc = op - offset;
+        if (offset >= matchLen) {
+            std::memcpy(dst + op, dst + matchSrc, matchLen);
+        } else {
+            // Overlapping run-length match copy (e.g. offset == 1)
+            for (size_t k = 0; k < matchLen; ++k) {
+                dst[op + k] = dst[matchSrc + k];
+            }
+        }
+        op += matchLen;
+    }
+    return op == dstLen && ip == srcLen;
+}
+
+std::vector<uint8_t> rleEncodeLegacyRGBA(const uint8_t* rgba, size_t pixelCount) {
     std::vector<uint8_t> out;
     out.reserve(pixelCount / 2 + 16);
     size_t i = 0;
@@ -139,7 +318,83 @@ std::vector<uint8_t> rleEncodeRGBA(const uint8_t* rgba, size_t pixelCount) {
     return out;
 }
 
+std::vector<uint8_t> planarDeltaLz4EncodeRGBA(const uint8_t* rgba, size_t pixelCount) {
+    const size_t totalBytes = pixelCount * 4u;
+    std::vector<uint8_t> planar(totalBytes);
+    for (size_t p = 0; p < 4; ++p) {
+        uint8_t* dst = planar.data() + p * pixelCount;
+        uint8_t prev = 0;
+        for (size_t i = 0; i < pixelCount; ++i) {
+            const uint8_t cur = rgba[i * 4 + p];
+            dst[i] = static_cast<uint8_t>(cur - prev);
+            prev = cur;
+        }
+    }
+
+    std::vector<uint8_t> out;
+    out.reserve(totalBytes / 3 + 32);
+    out.push_back(kPzMagic0);
+    out.push_back(kPzMagic1);
+    out.push_back(kPzMagic2);
+    out.push_back(kPzVer);
+    const uint32_t pxU32 = static_cast<uint32_t>(pixelCount);
+    out.push_back(static_cast<uint8_t>(pxU32 & 0xFFu));
+    out.push_back(static_cast<uint8_t>((pxU32 >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((pxU32 >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((pxU32 >> 24) & 0xFFu));
+
+    lz4BlockCompress(planar.data(), planar.size(), out);
+    return out;
+}
+
+} // namespace
+
+// Adaptive lossless pixel codec:
+//   - Flat/transparent tiles use ultra-compact legacy pixel RLE (5 bytes for a 64x64 solid tile!)
+//   - Anti-aliased strokes, gradients, airbrush & textured brushwork automatically upgrade to
+//     Planar-Delta-LZ4 ("PZ01") whenever it shrinks wire size (typically 3x-6x smaller over WAN!).
+std::vector<uint8_t> rleEncodeRGBA(const uint8_t* rgba, size_t pixelCount, bool allowCompressed) {
+    if (!rgba || pixelCount == 0) return {};
+    std::vector<uint8_t> rleOut = rleEncodeLegacyRGBA(rgba, pixelCount);
+    // Only invoke Planar-Delta-LZ4 when RLE did not already crush the tile >4:1
+    if (allowCompressed && pixelCount >= 64 && pixelCount <= 0x3FFFFFFFu && rleOut.size() > pixelCount) {
+        std::vector<uint8_t> pzOut = planarDeltaLz4EncodeRGBA(rgba, pixelCount);
+        if (!pzOut.empty() && pzOut.size() < rleOut.size()) {
+            return pzOut;
+        }
+    }
+    return rleOut;
+}
+
 bool rleDecodeRGBA(const uint8_t* rle, size_t rleSize, uint8_t* outRGBA, size_t expectedPixels) {
+    if (expectedPixels == 0) return rleSize == 0;
+    if (!rle || !outRGBA || rleSize == 0) return false;
+
+    // Detect Planar-Delta-LZ4 ("PZ01") payload cleanly (0x80 magic is impossible in legacy RLE)
+    if (rleSize >= 8 &&
+        rle[0] == kPzMagic0 && rle[1] == kPzMagic1 &&
+        rle[2] == kPzMagic2 && rle[3] == kPzVer) {
+        const uint32_t storedPx = static_cast<uint32_t>(rle[4]) |
+                                  (static_cast<uint32_t>(rle[5]) << 8) |
+                                  (static_cast<uint32_t>(rle[6]) << 16) |
+                                  (static_cast<uint32_t>(rle[7]) << 24);
+        if (storedPx != expectedPixels) return false;
+
+        std::vector<uint8_t> planar(expectedPixels * 4u);
+        if (!lz4BlockDecompress(rle + 8, rleSize - 8, planar.data(), planar.size())) {
+            return false;
+        }
+        for (size_t p = 0; p < 4; ++p) {
+            const uint8_t* src = planar.data() + p * expectedPixels;
+            uint8_t acc = 0;
+            for (size_t i = 0; i < expectedPixels; ++i) {
+                acc = static_cast<uint8_t>(acc + src[i]);
+                outRGBA[i * 4 + p] = acc;
+            }
+        }
+        return true;
+    }
+
     size_t inPos = 0;
     size_t outPx = 0;
     while (inPos < rleSize && outPx < expectedPixels) {
@@ -287,11 +542,12 @@ std::vector<uint8_t> encodeWelcomeExt(const WelcomeExt& welcome) {
     w.writeU16(welcome.width);
     w.writeU16(welcome.height);
     w.writeString(welcome.roomName);
-    if (!welcome.roomId.empty() || welcome.hostToken != 0 || welcome.isRemoteServer) {
-        w.writeString(welcome.roomId);
-        w.writeU64(welcome.hostToken);
-        w.writeU8(welcome.isRemoteServer ? 1 : 0);
-    }
+    w.writeString(welcome.roomId);
+    w.writeU64(welcome.hostToken);
+    w.writeU8(welcome.isRemoteServer ? 1 : 0);
+    w.writeU8(welcome.hasBaseProject ? 1 : 0);
+    w.writeString(welcome.hasBaseProject ? welcome.baseProjectFileName : std::string());
+    w.writeU32(welcome.hasBaseProject ? welcome.baseProjectCrc32 : 0u);
     return w.take();
 }
 
@@ -306,6 +562,17 @@ bool decodeWelcomeExt(const std::vector<uint8_t>& payload, WelcomeExt& out) {
         uint8_t remoteFlag = 0;
         if (r.readString(out.roomId) && r.readU64(out.hostToken) && r.readU8(remoteFlag)) {
             out.isRemoteServer = (remoteFlag != 0);
+            if (r.remaining() > 0) {
+                uint8_t hasProj = 0;
+                std::string projName;
+                uint32_t projCrc = 0;
+                if (r.readU8(hasProj) && r.readString(projName) && r.readU32(projCrc)) {
+                    out.welcomeHasProjectMeta = true;
+                    out.hasBaseProject        = (hasProj != 0);
+                    out.baseProjectFileName   = std::move(projName);
+                    out.baseProjectCrc32      = projCrc;
+                }
+            }
         }
     }
     return true;
@@ -338,10 +605,13 @@ std::vector<uint8_t> encodeLayerMeta(const LayerMeta& meta) {
                     (meta.isFolder ? 32 : 0);
     w.writeU8(flags);
     w.writeString(meta.name);
-    if (!meta.treePath.empty() || meta.parentLayerId != 0) {
+    if (!meta.treePath.empty() || meta.parentLayerId != 0 || meta.clientOpId != 0) {
         w.writeString(meta.treePath);
-        if (meta.parentLayerId != 0) {
+        if (meta.parentLayerId != 0 || meta.clientOpId != 0) {
             w.writeU32(meta.parentLayerId);
+            if (meta.clientOpId != 0) {
+                w.writeU32(meta.clientOpId);
+            }
         }
     }
     return w.take();
@@ -365,32 +635,47 @@ bool decodeLayerMeta(const std::vector<uint8_t>& payload, LayerMeta& meta) {
     meta.isFolder        = (flags & 32) != 0;
     meta.treePath.clear();
     meta.parentLayerId   = 0;
+    meta.clientOpId      = 0;
     if (r.remaining() >= 2) {
         r.readString(meta.treePath);
     }
     if (r.remaining() >= 4) {
         r.readU32(meta.parentLayerId);
     }
+    if (r.remaining() >= 4) {
+        r.readU32(meta.clientOpId);
+    }
     return true;
 }
 
-std::vector<uint8_t> encodeLayerReorder(const std::vector<uint32_t>& orderedLayerIds) {
+std::vector<uint8_t> encodeLayerReorder(const std::vector<uint32_t>& orderedLayerIds, uint32_t clientOpId) {
     ByteWriter w;
     uint16_t count = static_cast<uint16_t>(std::min<size_t>(orderedLayerIds.size(), 4096));
     w.writeU16(count);
     for (uint16_t i = 0; i < count; ++i) {
         w.writeU32(orderedLayerIds[i]);
     }
+    if (clientOpId != 0) {
+        w.writeU32(clientOpId);
+    }
     return w.take();
 }
 
-bool decodeLayerReorder(const std::vector<uint8_t>& payload, std::vector<uint32_t>& orderedLayerIds) {
+bool decodeLayerReorder(const std::vector<uint8_t>& payload, std::vector<uint32_t>& orderedLayerIds,
+                        uint32_t* outClientOpId) {
     ByteReader r(payload);
     uint16_t count = 0;
     if (!r.readU16(count) || count > 4096) return false;
     orderedLayerIds.resize(count);
     for (uint16_t i = 0; i < count; ++i) {
         if (!r.readU32(orderedLayerIds[i])) return false;
+    }
+    if (outClientOpId) {
+        uint32_t opId = 0;
+        if (r.remaining() >= 4) {
+            r.readU32(opId);
+        }
+        *outClientOpId = opId;
     }
     return true;
 }

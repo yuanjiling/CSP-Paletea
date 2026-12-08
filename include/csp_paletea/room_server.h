@@ -127,7 +127,8 @@ private:
     // two users drawing on the same layer don't clobber each other's strokes on Undo)
     struct PendingStrokeUndo {
         uint32_t layerId = 0;
-        std::vector<uint8_t> beforeLayerRGBA;
+        SparseTileSurface beforeLayer;
+        bool hasBefore = false;
         int minX = 0x7FFFFFFF;
         int minY = 0x7FFFFFFF;
         int maxX = -1;

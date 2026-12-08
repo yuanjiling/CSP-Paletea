@@ -198,6 +198,8 @@ bool RoomClient::connectInternal(const std::string& host, uint16_t port,
         std::lock_guard<std::mutex> lk(sendQueueMutex_);
         highSendQueue_.clear();
         highSendQueuedBytes_ = 0;
+        lowSendQueue_.clear();
+        lowSendQueuedBytes_ = 0;
         latestCursorWire_.clear();
         hasLatestCursorWire_ = false;
     }
@@ -208,6 +210,20 @@ bool RoomClient::connectInternal(const std::string& host, uint16_t port,
     isRemoteServer_.store(false);
     closedByHost_.store(false);
     snapshotInProgress_.store(false, std::memory_order_release);
+    welcomeHasProjectMeta_.store(false, std::memory_order_release);
+    roomHasBaseProject_.store(false, std::memory_order_release);
+    roomBaseProjectCrc32_.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        roomBaseProjectName_.clear();
+        lastAckedReorderOpId_ = 0;
+        lastAckedMetaOpIdByLayer_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        lastAckedReorderOpId_ = 0;
+        lastAckedMetaOpIdByLayer_.clear();
+    }
     localUserId_.store(0);
     hostUserId_.store(0);
     hostToken_.store(0);
@@ -293,6 +309,9 @@ void RoomClient::disconnect() {
     connGen_.fetch_add(1, std::memory_order_acq_rel);
     bool wasConnected = connected_.exchange(false);
     snapshotInProgress_.store(false, std::memory_order_release);
+    welcomeHasProjectMeta_.store(false, std::memory_order_release);
+    roomHasBaseProject_.store(false, std::memory_order_release);
+    roomBaseProjectCrc32_.store(0, std::memory_order_release);
     closeConfirmCv_.notify_all();
     sendQueueCv_.notify_all();
     sendSpaceCv_.notify_all();
@@ -314,8 +333,15 @@ void RoomClient::disconnect() {
         std::lock_guard<std::mutex> lk(sendQueueMutex_);
         highSendQueue_.clear();
         highSendQueuedBytes_ = 0;
+        lowSendQueue_.clear();
+        lowSendQueuedBytes_ = 0;
         latestCursorWire_.clear();
         hasLatestCursorWire_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        lastAckedReorderOpId_ = 0;
+        lastAckedMetaOpIdByLayer_.clear();
     }
     localUserId_.store(0);
     hostUserId_.store(0);
@@ -329,6 +355,11 @@ void RoomClient::disconnect() {
 std::string RoomClient::roomName() const {
     std::lock_guard<std::mutex> lock(stateMutex_);
     return roomName_;
+}
+
+std::string RoomClient::roomBaseProjectName() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return roomBaseProjectName_;
 }
 
 std::string RoomClient::roomId() const {
@@ -350,9 +381,40 @@ void RoomClient::setMaxSendQueueBytesForTest(size_t maxBytes) {
     maxSendQueueBytes_ = std::max<size_t>(maxBytes, 1024);
 }
 
+void RoomClient::promoteLowQueueForLayerLocked(uint32_t layerId) {
+    if (layerId == 0 || lowSendQueue_.empty()) return;
+    std::deque<LowPriorityFrame> kept;
+    for (auto& item : lowSendQueue_) {
+        if (item.layerId == layerId) {
+            const size_t sz = item.wire.size();
+            lowSendQueuedBytes_  = (lowSendQueuedBytes_ >= sz) ? (lowSendQueuedBytes_ - sz) : 0;
+            highSendQueuedBytes_ += sz;
+            highSendQueue_.push_back(std::move(item.wire));
+        } else {
+            kept.push_back(std::move(item));
+        }
+    }
+    lowSendQueue_ = std::move(kept);
+}
+
+void RoomClient::dropLowQueueForLayerLocked(uint32_t layerId) {
+    if (layerId == 0 || lowSendQueue_.empty()) return;
+    std::deque<LowPriorityFrame> kept;
+    for (auto& item : lowSendQueue_) {
+        if (item.layerId == layerId) {
+            const size_t sz = item.wire.size();
+            lowSendQueuedBytes_ = (lowSendQueuedBytes_ >= sz) ? (lowSendQueuedBytes_ - sz) : 0;
+        } else {
+            kept.push_back(std::move(item));
+        }
+    }
+    lowSendQueue_ = std::move(kept);
+}
+
 bool RoomClient::sendFrame(const Frame& frame) {
     if (!connected_.load(std::memory_order_acquire)) return false;
     std::vector<uint8_t> wire = encodeFrame(frame);
+    bool freedLowSpace = false;
     {
         std::lock_guard<std::mutex> lk(sendQueueMutex_);
         if (!connected_.load(std::memory_order_acquire)) return false;
@@ -363,17 +425,31 @@ bool RoomClient::sendFrame(const Frame& frame) {
             if (highSendQueuedBytes_ + wire.size() > maxSendQueueBytes_) {
                 return false;
             }
+            const size_t prevLowBytes = lowSendQueuedBytes_;
+            if (frame.header.type == MsgType::LayerDelete && frame.payload.size() >= 4) {
+                ByteReader r(frame.payload);
+                uint32_t lid = 0;
+                if (r.readU32(lid)) dropLowQueueForLayerLocked(lid);
+            } else if ((frame.header.type == MsgType::TilePatch || frame.header.type == MsgType::StrokeDabs) &&
+                       frame.payload.size() >= 4) {
+                ByteReader r(frame.payload);
+                uint32_t lid = 0;
+                if (r.readU32(lid)) promoteLowQueueForLayerLocked(lid);
+            }
+            freedLowSpace = (lowSendQueuedBytes_ < prevLowBytes);
             highSendQueuedBytes_ += wire.size();
             highSendQueue_.push_back(std::move(wire));
         }
     }
+    if (freedLowSpace) sendSpaceCv_.notify_all();
     sendQueueCv_.notify_one();
     return true;
 }
 
 bool RoomClient::sendTilePatchWithBackpressure(const TilePatchCmd& cmd,
                                                const std::atomic<bool>& stopFlag,
-                                               uint32_t maxWaitMs) {
+                                               uint32_t maxWaitMs,
+                                               bool lowPriority) {
     if (!connected_.load(std::memory_order_acquire) || stopFlag.load(std::memory_order_acquire)) {
         return false;
     }
@@ -383,26 +459,54 @@ bool RoomClient::sendTilePatchWithBackpressure(const TilePatchCmd& cmd,
     std::vector<uint8_t> wire = encodeFrame(f);
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
+    bool freedLowSpace = false;
     {
         std::unique_lock<std::mutex> lk(sendQueueMutex_);
-        while (connected_.load(std::memory_order_acquire) &&
-               !stopFlag.load(std::memory_order_acquire) &&
-               highSendQueuedBytes_ + wire.size() > maxSendQueueBytes_ &&
-               !highSendQueue_.empty()) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+        if (lowPriority) {
+            // Keep background initial-layer uploads tightly bounded (<= 1 MB ahead of the socket)
+            // so live strokes and peer cursors jump straight onto the wire without TCP bufferbloat!
+            const size_t lowCap = std::min<size_t>(maxSendQueueBytes_, 1024ULL * 1024ULL);
+            while (connected_.load(std::memory_order_acquire) &&
+                   !stopFlag.load(std::memory_order_acquire) &&
+                   lowSendQueuedBytes_ + wire.size() > lowCap &&
+                   !lowSendQueue_.empty()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return false;
+                }
+                sendSpaceCv_.wait_for(lk, std::chrono::milliseconds(50));
+            }
+            if (!connected_.load(std::memory_order_acquire) || stopFlag.load(std::memory_order_acquire)) {
                 return false;
             }
-            sendSpaceCv_.wait_for(lk, std::chrono::milliseconds(100));
+            if (lowSendQueuedBytes_ + wire.size() > lowCap && !lowSendQueue_.empty()) {
+                return false;
+            }
+            lowSendQueuedBytes_ += wire.size();
+            lowSendQueue_.push_back(LowPriorityFrame{cmd.layerId, std::move(wire)});
+        } else {
+            while (connected_.load(std::memory_order_acquire) &&
+                   !stopFlag.load(std::memory_order_acquire) &&
+                   highSendQueuedBytes_ + wire.size() > maxSendQueueBytes_ &&
+                   !highSendQueue_.empty()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return false;
+                }
+                sendSpaceCv_.wait_for(lk, std::chrono::milliseconds(100));
+            }
+            if (!connected_.load(std::memory_order_acquire) || stopFlag.load(std::memory_order_acquire)) {
+                return false;
+            }
+            if (highSendQueuedBytes_ + wire.size() > maxSendQueueBytes_ && !highSendQueue_.empty()) {
+                return false;
+            }
+            const size_t prevLowBytes = lowSendQueuedBytes_;
+            promoteLowQueueForLayerLocked(cmd.layerId);
+            freedLowSpace = (lowSendQueuedBytes_ < prevLowBytes);
+            highSendQueuedBytes_ += wire.size();
+            highSendQueue_.push_back(std::move(wire));
         }
-        if (!connected_.load(std::memory_order_acquire) || stopFlag.load(std::memory_order_acquire)) {
-            return false;
-        }
-        if (highSendQueuedBytes_ + wire.size() > maxSendQueueBytes_ && !highSendQueue_.empty()) {
-            return false;
-        }
-        highSendQueuedBytes_ += wire.size();
-        highSendQueue_.push_back(std::move(wire));
     }
+    if (freedLowSpace) sendSpaceCv_.notify_all();
     sendQueueCv_.notify_one();
     return true;
 }
@@ -410,26 +514,36 @@ bool RoomClient::sendTilePatchWithBackpressure(const TilePatchCmd& cmd,
 void RoomClient::sendLoop() {
     while (true) {
         std::vector<uint8_t> wire;
-        bool freedHighSpace = false;
+        bool freedSpace = false;
         {
             std::unique_lock<std::mutex> lk(sendQueueMutex_);
             sendQueueCv_.wait(lk, [this]() {
                 return !connected_.load(std::memory_order_acquire) ||
                        !highSendQueue_.empty() ||
-                       hasLatestCursorWire_;
+                       hasLatestCursorWire_ ||
+                       !lowSendQueue_.empty();
             });
             if (!connected_.load(std::memory_order_acquire)) break;
+            // Strict 3-lane drain priority:
+            //   1) highSendQueue_ (live strokes, undos, layer ops)
+            //   2) latestCursorWire_ (live peer cursor - never starved during background uploads!)
+            //   3) lowSendQueue_ (background initial layer uploads - yields after every single frame!)
             if (!highSendQueue_.empty()) {
                 wire = std::move(highSendQueue_.front());
                 highSendQueue_.pop_front();
-                highSendQueuedBytes_ -= wire.size();
-                freedHighSpace = true;
+                highSendQueuedBytes_ = (highSendQueuedBytes_ >= wire.size()) ? (highSendQueuedBytes_ - wire.size()) : 0;
+                freedSpace = true;
             } else if (hasLatestCursorWire_) {
                 wire = std::move(latestCursorWire_);
                 hasLatestCursorWire_ = false;
+            } else if (!lowSendQueue_.empty()) {
+                wire = std::move(lowSendQueue_.front().wire);
+                lowSendQueue_.pop_front();
+                lowSendQueuedBytes_ = (lowSendQueuedBytes_ >= wire.size()) ? (lowSendQueuedBytes_ - wire.size()) : 0;
+                freedSpace = true;
             }
         }
-        if (freedHighSpace) {
+        if (freedSpace) {
             sendSpaceCv_.notify_all();
         }
         if (!wire.empty()) {
@@ -469,6 +583,13 @@ bool RoomClient::sendUpdateLayer(const LayerMeta& meta) {
     return sendFrame(f);
 }
 
+uint32_t RoomClient::sendUpdateLayerTracked(LayerMeta meta) {
+    uint32_t opId = nextClientOpId_.fetch_add(1, std::memory_order_acq_rel);
+    if (opId == 0) opId = nextClientOpId_.fetch_add(1, std::memory_order_acq_rel);
+    meta.clientOpId = opId;
+    return sendUpdateLayer(meta) ? opId : 0u;
+}
+
 bool RoomClient::sendDeleteLayer(uint32_t layerId) {
     ByteWriter w;
     w.writeU32(layerId);
@@ -481,8 +602,17 @@ bool RoomClient::sendDeleteLayer(uint32_t layerId) {
 bool RoomClient::sendReorderLayers(const std::vector<uint32_t>& orderedLayerIds) {
     Frame f;
     f.header.type = MsgType::LayerReorder;
-    f.payload = encodeLayerReorder(orderedLayerIds);
+    f.payload = encodeLayerReorder(orderedLayerIds, 0);
     return sendFrame(f);
+}
+
+uint32_t RoomClient::sendReorderLayersTracked(const std::vector<uint32_t>& orderedLayerIds) {
+    uint32_t opId = nextClientOpId_.fetch_add(1, std::memory_order_acq_rel);
+    if (opId == 0) opId = nextClientOpId_.fetch_add(1, std::memory_order_acq_rel);
+    Frame f;
+    f.header.type = MsgType::LayerReorder;
+    f.payload = encodeLayerReorder(orderedLayerIds, opId);
+    return sendFrame(f) ? opId : 0u;
 }
 
 bool RoomClient::sendStrokeDabs(const StrokeDabsCmd& cmd) {
@@ -620,10 +750,17 @@ std::vector<PeerInfo> RoomClient::getPeerList() const {
     return out;
 }
 
-void RoomClient::getLastReorderInfo(uint64_t& outSeq, uint8_t& outSenderUid) const {
+void RoomClient::getLastReorderInfo(uint64_t& outSeq, uint8_t& outSenderUid, uint32_t* outAckedOpId) const {
     std::lock_guard<std::mutex> lock(stateMutex_);
     outSeq       = lastReorderSeq_;
     outSenderUid = lastReorderSenderUid_;
+    if (outAckedOpId) *outAckedOpId = lastAckedReorderOpId_;
+}
+
+uint32_t RoomClient::lastAckedMetaOpId(uint32_t layerId) const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    auto it = lastAckedMetaOpIdByLayer_.find(layerId);
+    return (it != lastAckedMetaOpIdByLayer_.end()) ? it->second : 0u;
 }
 
 uint64_t RoomClient::canvasStateHash() const {
@@ -817,8 +954,12 @@ void RoomClient::handleFrame(const Frame& frame) {
                 hostUserId_.store(wext.hostUserId);
                 hostToken_.store(wext.hostToken);
                 isRemoteServer_.store(wext.isRemoteServer);
-                roomName_ = wext.roomName;
-                roomId_   = wext.roomId;
+                welcomeHasProjectMeta_.store(wext.welcomeHasProjectMeta, std::memory_order_release);
+                roomHasBaseProject_.store(wext.hasBaseProject, std::memory_order_release);
+                roomBaseProjectCrc32_.store(wext.baseProjectCrc32, std::memory_order_release);
+                roomName_            = wext.roomName;
+                roomId_              = wext.roomId;
+                roomBaseProjectName_ = wext.baseProjectFileName;
                 canvas_.reset(wext.width, wext.height);
                 dirtyCanvas = true;
                 dirtyLayers = true;
@@ -911,6 +1052,10 @@ void RoomClient::handleFrame(const Frame& frame) {
         case MsgType::LayerUpdate: {
             LayerMeta meta;
             if (decodeLayerMeta(frame.payload, meta)) {
+                if (frame.header.userId == myUid && meta.clientOpId != 0) {
+                    auto& curAck = lastAckedMetaOpIdByLayer_[meta.layerId];
+                    if (meta.clientOpId > curAck) curAck = meta.clientOpId;
+                }
                 if (canvas_.updateLayer(meta)) {
                     dirtyLayers = true;
                     dirtyCanvas = true;
@@ -924,6 +1069,7 @@ void RoomClient::handleFrame(const Frame& frame) {
             uint32_t layerId = 0;
             if (r.readU32(layerId) && canvas_.deleteLayer(layerId)) {
                 recentRemoteEdits_.erase(layerId);
+                lastAckedMetaOpIdByLayer_.erase(layerId);
                 dirtyLayers = true;
                 dirtyCanvas = true;
                 remoteDirtyCanvas = true;
@@ -932,10 +1078,14 @@ void RoomClient::handleFrame(const Frame& frame) {
         }
         case MsgType::LayerReorder: {
             std::vector<uint32_t> order;
-            if (decodeLayerReorder(frame.payload, order)) {
+            uint32_t reorderOpId = 0;
+            if (decodeLayerReorder(frame.payload, order, &reorderOpId)) {
                 const bool changed = canvas_.reorderLayers(order);
                 ++lastReorderSeq_;
                 lastReorderSenderUid_ = frame.header.userId;
+                if (frame.header.userId == myUid && reorderOpId != 0 && reorderOpId > lastAckedReorderOpId_) {
+                    lastAckedReorderOpId_ = reorderOpId;
+                }
                 if (changed) {
                     dirtyLayers = true;
                     dirtyCanvas = true;

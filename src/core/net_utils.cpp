@@ -2,6 +2,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <windows.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -12,14 +13,20 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <unordered_set>
 
 namespace cspdp {
 
 namespace {
 
-bool isTailscaleIPv4(uint8_t a, uint8_t b) {
-    // Tailscale uses RFC 6598 CGNAT range: 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+bool isCgnatIPv4(uint8_t a, uint8_t b) {
+    // RFC 6598 CGNAT range: 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
     return (a == 100 && b >= 64 && b <= 127);
+}
+
+bool isBenchmarkProxyIPv4(uint8_t a, uint8_t b) {
+    // RFC 2544 range: 198.18.0.0/15, widely used by Clash / Mihomo / sing-box FakeIP & TUN
+    return (a == 198 && (b == 18 || b == 19));
 }
 
 bool isPrivateLanIPv4(uint8_t a, uint8_t b) {
@@ -29,60 +36,259 @@ bool isPrivateLanIPv4(uint8_t a, uint8_t b) {
     return false;
 }
 
+std::string toLowerAscii(std::string s) {
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return s;
+}
+
+bool containsAny(const std::string& haystack, std::initializer_list<const char*> needles) {
+    for (const char* n : needles) {
+        if (n && n[0] && haystack.find(n) != std::string::npos) return true;
+    }
+    return false;
+}
+
+std::string wideToUtf8Net(const wchar_t* ws) {
+    if (!ws || !ws[0]) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n - 1, nullptr, nullptr);
+    return out;
+}
+
+bool parseIPv4Octets(const std::string& ip, uint8_t& a, uint8_t& b, uint8_t& c, uint8_t& d) {
+    IN_ADDR addr{};
+    if (inet_pton(AF_INET, ip.c_str(), &addr) != 1) return false;
+    const uint32_t ipNet = addr.s_addr;
+    a = static_cast<uint8_t>(ipNet & 0xFF);
+    b = static_cast<uint8_t>((ipNet >> 8) & 0xFF);
+    c = static_cast<uint8_t>((ipNet >> 16) & 0xFF);
+    d = static_cast<uint8_t>((ipNet >> 24) & 0xFF);
+    return true;
+}
+
 } // namespace
+
+bool classifyLocalAdapterIPv4(const std::string& ip,
+                              const std::string& friendlyNameUtf8,
+                              const std::string& descriptionUtf8,
+                              LocalNetAddress& outAddr,
+                              int& outPriority) {
+    uint8_t a = 0, b = 0, c = 0, d = 0;
+    if (!parseIPv4Octets(ip, a, b, c, d)) return false;
+
+    // Exclude unspecified, loopback, APIPA link-local, multicast/reserved, and proxy FakeIP TUN range
+    if (a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224 || isBenchmarkProxyIPv4(a, b)) {
+        return false;
+    }
+
+    const std::string meta = toLowerAscii(friendlyNameUtf8 + " " + descriptionUtf8);
+
+    // 1. Cloudflare WARP special handling:
+    //    - Zero Trust / private WARP (100.64.0.0/10, e.g. 100.96.x.x) is routable inside team mesh -> allow
+    //    - Consumer outbound WARP (e.g. 172.16.0.2) is NOT directly reachable by peers -> exclude
+    if (containsAny(meta, {"cloudflare", "warp"})) {
+        if (isCgnatIPv4(a, b)) {
+            outAddr = LocalNetAddress{ip, "WARP 私网", false, true, false};
+            outPriority = 20;
+            return true;
+        }
+        return false;
+    }
+
+    // 2. Explicit overlay / virtual LAN VPN whitelist (highest priority)
+    if (containsAny(meta, {"tailscale", "headscale"})) {
+        outAddr = LocalNetAddress{ip, "Tailscale", true, true, false};
+        outPriority = 10;
+        return true;
+    }
+    if (containsAny(meta, {"zerotier"})) {
+        outAddr = LocalNetAddress{ip, "ZeroTier", false, true, false};
+        outPriority = 11;
+        return true;
+    }
+    if (containsAny(meta, {"radmin"})) {
+        outAddr = LocalNetAddress{ip, "Radmin VPN", false, true, false};
+        outPriority = 12;
+        return true;
+    }
+    if (containsAny(meta, {"easytier"})) {
+        outAddr = LocalNetAddress{ip, "EasyTier", false, true, false};
+        outPriority = 13;
+        return true;
+    }
+    if (containsAny(meta, {"netbird"})) {
+        outAddr = LocalNetAddress{ip, "NetBird", false, true, false};
+        outPriority = 14;
+        return true;
+    }
+    if (containsAny(meta, {"wireguard"})) {
+        outAddr = LocalNetAddress{ip, "WireGuard", false, true, false};
+        outPriority = 15;
+        return true;
+    }
+    if (containsAny(meta, {"hamachi"})) {
+        outAddr = LocalNetAddress{ip, "Hamachi", false, true, false};
+        outPriority = 16;
+        return true;
+    }
+    if (containsAny(meta, {"oraybox", "orayvpn", "pgyvpn", "pgy", "oray", "\xe8\x92\xb2\xe5\x85\xac\xe8\x8b\xb1"})) {
+        outAddr = LocalNetAddress{ip, "蒲公英", false, true, false};
+        outPriority = 17;
+        return true;
+    }
+    if (containsAny(meta, {"nebula"})) {
+        outAddr = LocalNetAddress{ip, "Nebula", false, true, false};
+        outPriority = 18;
+        return true;
+    }
+    if (containsAny(meta, {"openvpn", "tap-windows"})) {
+        outAddr = LocalNetAddress{ip, "OpenVPN", false, true, false};
+        outPriority = 19;
+        return true;
+    }
+
+    // 3. Exclude outbound proxy TUN adapters & local VM/WSL/container virtual switches
+    if (containsAny(meta, {
+            "clash", "mihomo", "metacubex", "sing-box", "sing-tun", "singbox",
+            "v2ray", "xray", "nekoray", "flclash", "hiddify", "shadowsocks", "surge", "loon",
+            "vmware", "vmnet", "virtualbox", "vbox", "hyper-v", "vethernet", "wsl",
+            "docker", "podman", "kube", "npcap", "loopback", "teredo", "isatap",
+            "bluetooth", "\xe8\x93\x9d\xe7\x89\x99"
+        })) {
+        return false;
+    }
+
+    // 4. Subnet-based fallback for unnamed/renamed overlay VPN adapters
+    if (isCgnatIPv4(a, b)) {
+        outAddr = LocalNetAddress{ip, "Tailscale", true, true, false};
+        outPriority = 25;
+        return true;
+    }
+    if (a == 26) {
+        outAddr = LocalNetAddress{ip, "Radmin VPN", false, true, false};
+        outPriority = 26;
+        return true;
+    }
+    if (a == 25) {
+        outAddr = LocalNetAddress{ip, "Hamachi", false, true, false};
+        outPriority = 27;
+        return true;
+    }
+
+    // 5. Private LAN (prefer standard 192.168.x.x slightly ahead of 10.x / 172.16-31.x)
+    if (isPrivateLanIPv4(a, b)) {
+        outAddr = LocalNetAddress{ip, "局域网", false, false, true};
+        outPriority = (a == 192 && b == 168) ? 50 : 51;
+        return true;
+    }
+
+    return false;
+}
 
 std::vector<LocalNetAddress> detectLocalShareableIPs() {
     WSADATA wsa{};
     const bool wsaOk = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
 
-    std::vector<LocalNetAddress> tailscaleList;
-    std::vector<LocalNetAddress> lanList;
+    struct RankedAddr {
+        LocalNetAddress addr;
+        int             priority = 100;
+        size_t          order    = 0;
+    };
+    std::vector<RankedAddr> ranked;
+    std::unordered_set<std::string> seenIps;
+    size_t seq = 0;
 
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s != INVALID_SOCKET) {
-        INTERFACE_INFO ifList[32]{};
-        DWORD bytesReturned = 0;
-        if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, nullptr, 0,
-                     ifList, sizeof(ifList), &bytesReturned, nullptr, nullptr) == 0) {
-            const size_t count = bytesReturned / sizeof(INTERFACE_INFO);
-            for (size_t i = 0; i < count; ++i) {
-                if ((ifList[i].iiFlags & IFF_UP) == 0) continue;
-                if ((ifList[i].iiFlags & IFF_LOOPBACK) != 0) continue;
-                if (ifList[i].iiAddress.Address.sa_family != AF_INET) continue;
+    auto tryAdd = [&](const std::string& ip, const std::string& friendly, const std::string& desc) {
+        if (ip.empty() || seenIps.count(ip)) return;
+        LocalNetAddress cand;
+        int prio = 100;
+        if (classifyLocalAdapterIPv4(ip, friendly, desc, cand, prio)) {
+            seenIps.insert(ip);
+            ranked.push_back(RankedAddr{std::move(cand), prio, seq++});
+        }
+    };
 
-                const auto& sin = ifList[i].iiAddress.AddressIn;
-                const uint32_t ipNet = sin.sin_addr.s_addr;
-                const uint8_t a = static_cast<uint8_t>(ipNet & 0xFF);
-                const uint8_t b = static_cast<uint8_t>((ipNet >> 8) & 0xFF);
-                if (a == 0 || a == 127 || (a == 169 && b == 254)) continue;
+    // Primary path: GetAdaptersAddresses (provides adapter FriendlyName + Description + OperStatus)
+    bool usedAdaptersApi = false;
+    ULONG bufLen = 16 * 1024;
+    std::vector<uint8_t> buf(bufLen);
+    ULONG ret = ERROR_BUFFER_OVERFLOW;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        buf.resize(bufLen);
+        ret = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                   reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()), &bufLen);
+        if (ret != ERROR_BUFFER_OVERFLOW) break;
+    }
+    if (ret == NO_ERROR) {
+        usedAdaptersApi = true;
+        for (const auto* ad = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buf.data());
+             ad != nullptr; ad = ad->Next) {
+            if (ad->OperStatus != IfOperStatusUp) continue;
+            if (ad->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
 
+            const std::string friendly = wideToUtf8Net(ad->FriendlyName);
+            const std::string desc     = wideToUtf8Net(ad->Description);
+
+            for (const auto* ua = ad->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+                if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
                 char ipBuf[INET_ADDRSTRLEN] = {};
-                if (!inet_ntop(AF_INET, &sin.sin_addr, ipBuf, sizeof(ipBuf))) continue;
-
-                if (isTailscaleIPv4(a, b)) {
-                    tailscaleList.push_back(LocalNetAddress{ipBuf, "Tailscale", true, false});
-                } else if (isPrivateLanIPv4(a, b)) {
-                    lanList.push_back(LocalNetAddress{ipBuf, "局域网", false, true});
-                }
+                if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
+                tryAdd(ipBuf, friendly, desc);
             }
         }
-        closesocket(s);
+    }
+
+    // Fallback path: Winsock SIO_GET_INTERFACE_LIST if GetAdaptersAddresses failed
+    if (!usedAdaptersApi) {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+        if (s != INVALID_SOCKET) {
+            INTERFACE_INFO ifList[32]{};
+            DWORD bytesReturned = 0;
+            if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, nullptr, 0,
+                         ifList, sizeof(ifList), &bytesReturned, nullptr, nullptr) == 0) {
+                const size_t count = bytesReturned / sizeof(INTERFACE_INFO);
+                for (size_t i = 0; i < count; ++i) {
+                    if ((ifList[i].iiFlags & IFF_UP) == 0) continue;
+                    if ((ifList[i].iiFlags & IFF_LOOPBACK) != 0) continue;
+                    if (ifList[i].iiAddress.Address.sa_family != AF_INET) continue;
+
+                    const auto& sin = ifList[i].iiAddress.AddressIn;
+                    char ipBuf[INET_ADDRSTRLEN] = {};
+                    if (!inet_ntop(AF_INET, &sin.sin_addr, ipBuf, sizeof(ipBuf))) continue;
+                    tryAdd(ipBuf, "", "");
+                }
+            }
+            closesocket(s);
+        }
     }
 
     if (wsaOk) {
         WSACleanup();
     }
 
+    std::sort(ranked.begin(), ranked.end(), [](const RankedAddr& lhs, const RankedAddr& rhs) {
+        if (lhs.priority != rhs.priority) return lhs.priority < rhs.priority;
+        return lhs.order < rhs.order;
+    });
+
     std::vector<LocalNetAddress> out;
-    for (auto& x : tailscaleList) out.push_back(std::move(x));
-    for (auto& x : lanList) out.push_back(std::move(x));
-    out.push_back(LocalNetAddress{"127.0.0.1", "本机", false, false});
+    out.reserve(ranked.size() + 1);
+    for (auto& r : ranked) {
+        out.push_back(std::move(r.addr));
+    }
+    out.push_back(LocalNetAddress{"127.0.0.1", "本机", false, false, false});
     return out;
 }
 
 LocalNetAddress pickBestShareableIP() {
     auto list = detectLocalShareableIPs();
-    return list.empty() ? LocalNetAddress{"127.0.0.1", "本机", false, false} : list.front();
+    return list.empty() ? LocalNetAddress{"127.0.0.1", "本机", false, false, false} : list.front();
 }
 
 bool parseRoomAddress(const std::string& rawInput, std::string& outHost, uint16_t& inOutPort, std::string& outRoomId) {

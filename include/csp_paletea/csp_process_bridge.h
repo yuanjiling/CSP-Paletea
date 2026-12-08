@@ -37,6 +37,7 @@ public:
     bool isPenCaptureEnabled() const { return penCaptureEnabled_.load(); }
     void setPenCaptureCallback(std::function<void(const CapturedPenSample&)> cb);
     void setTabToggleCallback(std::function<void()> cb);
+    void setCommitWakeupCallback(std::function<void()> cb);
 
     // Executes a task safely on CSP's own UI main thread (required for LayerObject::CreateLayer!)
     bool runOnCspMainThread(std::function<void()> task);
@@ -50,20 +51,23 @@ public:
     bool isAttachedToCsp() const { return attachedToCsp_.load(); }
     std::string hostVersion() const { return hostVersion_; }
     HWND cspMainWindow() const { return cspMainHwnd_; }
-    void recordUndoKeyPressed() {
+    void recordUndoKeyPressed(bool triggerWakeup = true) {
         uint64_t now = GetTickCount64();
         lastUndoKeyTick_.store(now, std::memory_order_relaxed);
         lastUndoOrRedoTick_.store(now, std::memory_order_relaxed);
+        if (triggerWakeup) fireCommitWakeup();
     }
-    void recordRedoKeyPressed() {
+    void recordRedoKeyPressed(bool triggerWakeup = true) {
         uint64_t now = GetTickCount64();
         lastUndoOrRedoTick_.store(now, std::memory_order_relaxed);
         lastEditActionTick_.store(now, std::memory_order_relaxed);
+        if (triggerWakeup) fireCommitWakeup();
     }
-    void recordDirectCanvasEdit() {
+    void recordDirectCanvasEdit(bool triggerWakeup = true) {
         uint64_t now = GetTickCount64();
         lastDirectEditTick_.store(now, std::memory_order_relaxed);
         lastEditActionTick_.store(now, std::memory_order_relaxed);
+        if (triggerWakeup) fireCommitWakeup();
     }
     uint64_t msSinceLastUndoKey() const;
     void recordEditActionTick() { lastEditActionTick_.store(GetTickCount64(), std::memory_order_relaxed); }
@@ -109,8 +113,12 @@ private:
     std::atomic<uint64_t> lastDirectEditTick_{0};
     std::atomic<uint64_t> lastEditActionTick_{0};
 
+    void fireCommitWakeup();
+
     std::function<void()> onOpenPanel_;
     std::function<void()> onTabToggle_;
+    std::mutex            wakeupCbMutex_;
+    std::function<void()> onCommitWakeup_;
     std::function<void(const CapturedPenSample&)> onPenSample_;
 };
 

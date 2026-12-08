@@ -50,10 +50,12 @@ bool FileSyncBridge::exportCanvasAtomic(const CanvasEngine& engine) const {
         writeFileAtomic((root / "composite.png").u8string(), compPng);
     }
 
+    std::vector<uint8_t> layerFullBuf;
     for (const Layer& layer : engine.layers()) {
-        if (layer.meta.isFolder || layer.rgba.empty()) continue;
+        if (layer.meta.isFolder) continue;
+        layer.pixels.readFullRGBA(engine.width(), engine.height(), layerFullBuf);
         std::vector<uint8_t> layerPng;
-        if (CanvasEngine::writePngBytes(engine.width(), engine.height(), layer.rgba.data(), layerPng)) {
+        if (CanvasEngine::writePngBytes(engine.width(), engine.height(), layerFullBuf.data(), layerPng)) {
             std::string fname = "layer_" + std::to_string(layer.meta.layerId) + ".png";
             writeFileAtomic((root / fname).u8string(), layerPng);
         }

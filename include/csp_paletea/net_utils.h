@@ -8,14 +8,23 @@ namespace cspdp {
 
 struct LocalNetAddress {
     std::string ip;
-    std::string label;     // e.g. "Tailscale", "局域网", "本机"
-    bool        isTailscale = false;
-    bool        isLan       = false;
+    std::string label;           // e.g. "Tailscale", "ZeroTier", "Radmin VPN", "局域网", "本机"
+    bool        isTailscale  = false;
+    bool        isOverlayVpn = false;
+    bool        isLan        = false;
 };
 
+// Classifies an adapter's IPv4 address using its friendly name, description, and IPv4 octets.
+// Returns false for unusable/excluded adapters (e.g. proxy TUN, VM/WSL virtual switch, link-local, loopback).
+bool classifyLocalAdapterIPv4(const std::string& ip,
+                              const std::string& friendlyNameUtf8,
+                              const std::string& descriptionUtf8,
+                              LocalNetAddress& outAddr,
+                              int& outPriority);
+
 // Discovers active local IPv4 addresses sorted by best remote reachability:
-//   1) Tailscale CGNAT (100.64.0.0/10)
-//   2) Private LAN (192.168.x.x, 10.x.x.x, 172.16-31.x.x)
+//   1) Overlay VPNs (Tailscale, ZeroTier, Radmin VPN, EasyTier, NetBird, WireGuard, Hamachi, 蒲公英, Nebula, OpenVPN, WARP 私网)
+//   2) Private LAN (192.168.x.x, 10.x.x.x, 172.16-31.x.x; excluding proxy TUN & VM/WSL virtual adapters)
 //   3) Loopback (127.0.0.1)
 std::vector<LocalNetAddress> detectLocalShareableIPs();
 
