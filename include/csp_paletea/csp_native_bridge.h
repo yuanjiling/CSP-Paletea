@@ -120,7 +120,8 @@ public:
                              std::function<bool()> moveDownViaCommand = nullptr,
                              std::function<bool()> selectUpViaCommand = nullptr,
                              std::function<bool()> selectDownViaCommand = nullptr,
-                             std::function<bool()> createFolderViaCommand = nullptr);
+                             std::function<bool()> createFolderViaCommand = nullptr,
+                             uintptr_t selectLayerFuncAddr = 0);
 
 private:
     CspNativeBridge() = default;

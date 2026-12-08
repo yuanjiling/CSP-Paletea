@@ -105,14 +105,15 @@ private:
         bool      currentExtentEmpty = false;
         int       nextRowOff         = 0;
         int       stripHeight        = 256;
-        std::unique_ptr<DirectReadPayload> payload;
+        std::unique_ptr<DirectReadPayload>  payload;
+        std::shared_ptr<DirectReadSliceJob> nextJob; // Multi-layer / folder sweep chain!
     };
     void syncDirectNativeLayers();
     void applyRemoteDirtyRectsToDirectCsp();
     void retryFailedRemoteWritesDirect();
     void queueFailedRemoteWriteLocked(uint32_t layerId, uint16_t x, uint16_t y, uint16_t w, uint16_t h, int attempts);
     void pollActiveNativeLayerDirect(bool useFastStrokeBbox = false);
-    void pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job);
+    void pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job, bool deferFirstSlice = false);
     void enqueueDirectReadPayload(std::unique_ptr<DirectReadPayload> payload);
     void directSendWorkerLoop();
     void handleDirectReadResult(DirectReadPayload* payload);
@@ -137,6 +138,9 @@ private:
         std::vector<uint8_t> bytes;
     };
     void handleProjectFileReceived(ReceivedProjectPayload* payload);
+    bool tryMatchOpenLocalClip(uint16_t cw, uint16_t ch,
+                               const std::vector<LayerMeta>& roomLayers,
+                               const std::string& expectedClipFileName = "");
     bool autoOpenBlankCanvasInCsp(uint16_t cw, uint16_t ch);
 
     // Custom modern dark UI painting & DPI scaling
@@ -234,8 +238,9 @@ private:
     HWND btnPrimaryGo_     = nullptr;
 
     // Host create-mode (local direct vs remote multi-room server)
-    bool createOnRemoteServer_  = false;
-    bool closingRoomExplicitly_ = false;
+    bool createOnRemoteServer_     = false;
+    bool closingRoomExplicitly_    = false;
+    uint64_t closedRoomExplicitlyTick_ = 0;
     std::string activeRemoteRoomKey_;
 
     // Managed async connect & .clip upload threads (strictly scoped to room/window lifetime)
@@ -376,6 +381,7 @@ private:
     std::atomic<bool>                                 directPollInFlight_{false};
     bool                                              initialDirectPushDone_    = false;
     bool                                              wasPenDownOnCanvas_       = false;
+    bool                                              wasLButtonDownForDefer_   = false;
     bool                                              strokeFastBboxValid_      = false;
     float                                             strokeMinCx_              = 0.0f;
     float                                             strokeMinCy_              = 0.0f;

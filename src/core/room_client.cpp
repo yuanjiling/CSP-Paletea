@@ -207,6 +207,7 @@ bool RoomClient::connectInternal(const std::string& host, uint16_t port,
     connected_.store(true);
     isRemoteServer_.store(false);
     closedByHost_.store(false);
+    snapshotInProgress_.store(false, std::memory_order_release);
     localUserId_.store(0);
     hostUserId_.store(0);
     hostToken_.store(0);
@@ -291,6 +292,7 @@ void RoomClient::disconnect() {
     connectCancel_.store(true, std::memory_order_release);
     connGen_.fetch_add(1, std::memory_order_acq_rel);
     bool wasConnected = connected_.exchange(false);
+    snapshotInProgress_.store(false, std::memory_order_release);
     closeConfirmCv_.notify_all();
     sendQueueCv_.notify_all();
     sendSpaceCv_.notify_all();
@@ -844,6 +846,7 @@ void RoomClient::handleFrame(const Frame& frame) {
             uint16_t w = 0, h = 0;
             uint32_t count = 0;
             if (r.readU16(w) && r.readU16(h) && r.readU32(count)) {
+                snapshotInProgress_.store(true, std::memory_order_release);
                 canvas_.reset(w, h);
                 recentRemoteEdits_.clear();
             }
@@ -888,6 +891,7 @@ void RoomClient::handleFrame(const Frame& frame) {
             break;
         }
         case MsgType::SnapshotEnd: {
+            snapshotInProgress_.store(false, std::memory_order_release);
             dirtyLayers = true;
             dirtyCanvas = true;
             remoteDirtyCanvas = true;

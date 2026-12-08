@@ -364,6 +364,7 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
     const void* layerMoveDnToken   = nullptr;
     const void* layerSelectUpToken = nullptr;
     const void* layerSelectDnToken = nullptr;
+    uintptr_t   dynamicSelectLayerFunc = 0;
     std::vector<std::string> seenFolderCmdNames;
     {
         const auto* funcs = reinterpret_cast<const NativeCode::FunctionRange*>(scanBase + excDir.VirtualAddress);
@@ -496,6 +497,38 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
         } else {
             writeLiveLog("Viewport Bridge AOB not matched on this CSP build (falling back to estimated viewport)");
         }
+
+        // Dynamically locate CSP's O(1) native LayerObject_SelectThisLayer_Func across CSP 2.x/3.x/4.x/5.x
+        // (eliminates any dependency on CSPAddrTable.json for instant, flicker-free, collapsed-folder-safe layer selection!)
+        auto selSites = code.Find(
+            "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 "
+            "48 8D AC 24 E0 FE FF FF 48 81 EC 20 02 00 00 "
+            "48 8B 05 ?? ?? ?? ?? "
+            "48 33 C4 48 89 85 10 01 00 00 "
+            "44 89 4C 24 28 41 8B D8 4C 8B F2 4C 8B F9 "
+            "48 89 4C 24 60 48 89 54 24 68 "
+            "48 8B 01 48 89 44 24 30 48 8B 49 08 48 89 4C 24 38");
+        if (selSites.size() != 1) {
+            // Relaxed frame-offset variant (still requires unique single match for 100% safety!)
+            selSites = code.Find(
+                "48 89 5C 24 ?? 55 56 57 41 54 41 55 41 56 41 57 "
+                "48 8D AC 24 ?? ?? FF FF 48 81 EC ?? ?? 00 00 "
+                "48 8B 05 ?? ?? ?? ?? "
+                "48 33 C4 48 89 85 ?? ?? 00 00 "
+                "44 89 4C 24 ?? 41 8B D8 4C 8B F2 4C 8B F9 "
+                "48 89 4C 24 ?? 48 89 54 24 ?? "
+                "48 8B 01 48 89 44 24 ?? 48 8B 49 08 48 89 4C 24 ??");
+        }
+        if (selSites.size() == 1) {
+            const uint32_t selRva = selSites.front();
+            dynamicSelectLayerFunc = reinterpret_cast<uintptr_t>(base) + selRva;
+            std::ostringstream selOss;
+            selOss << "Located dynamic SelectThisLayer_Func via AOB! RVA=0x" << std::hex << selRva;
+            writeLiveLog(selOss.str());
+        } else {
+            writeLiveLog("SelectThisLayer_Func AOB matches=" + std::to_string(selSites.size()) +
+                         " (will use CSPAddrTable or command-walk fallback)");
+        }
     }
 
     auto lookupFn   = lookupCommand_;
@@ -517,7 +550,8 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
         makeCmdFn(layerMoveDnToken),
         makeCmdFn(layerSelectUpToken),
         makeCmdFn(layerSelectDnToken),
-        makeCmdFn(folderNewToken));
+        makeCmdFn(folderNewToken),
+        dynamicSelectLayerFunc);
 
     // Also locate CSP's native LayerName field & string resize allocator (multi-version safe!)
     // Pass `entries` directly because LocateNativeMenu cross-checks CustomAdjustment_CommandToken!

@@ -1,6 +1,7 @@
 #include "csp_paletea/csp_native_bridge.h"
 #include "csp_paletea/csp_hook_engine.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cwctype>
 #include <cstdlib>
@@ -171,11 +172,15 @@ void CspNativeBridge::setDynamicFallbacks(uintptr_t controllerRootAddr,
                                           std::function<bool()> moveDownViaCommand,
                                           std::function<bool()> selectUpViaCommand,
                                           std::function<bool()> selectDownViaCommand,
-                                          std::function<bool()> createFolderViaCommand) {
+                                          std::function<bool()> createFolderViaCommand,
+                                          uintptr_t selectLayerFuncAddr) {
     if (controllerRootAddr != 0) {
         if (addrCanvasSizeBase_ == 0) addrCanvasSizeBase_ = controllerRootAddr;
         if (addrLayerBase_ == 0)      addrLayerBase_      = controllerRootAddr;
         initialized_ = true;
+    }
+    if (selectLayerFuncAddr != 0 && addrSelectLayerFunc_ == 0) {
+        addrSelectLayerFunc_ = selectLayerFuncAddr;
     }
     if (createLayerViaCommand)  createLayerCommandFallback_  = std::move(createLayerViaCommand);
     if (createFolderViaCommand) createFolderCommandFallback_ = std::move(createFolderViaCommand);
@@ -980,6 +985,36 @@ bool safeSetFolderOpenFlag(uintptr_t folderPtr, bool open) {
     }
 }
 
+bool safeInvokeSelectLayerFunc(uintptr_t layerBaseAddr, uintptr_t selectFuncAddr,
+                               uintptr_t targetPtr, uintptr_t targetRefPtr, bool select) {
+    if (!layerBaseAddr || !selectFuncAddr || !targetPtr || !targetRefPtr) return false;
+    if (!CspNativeBridge::isPtrValid(layerBaseAddr)) return false;
+
+    uintptr_t base = *reinterpret_cast<const uintptr_t*>(layerBaseAddr);
+    if (!CspNativeBridge::isPtrValid(base + 0x1D8)) return false;
+
+    uintptr_t refPtr = *reinterpret_cast<const uintptr_t*>(base + 0x1D8);
+    if (!CspNativeBridge::isPtrValid(refPtr + 8, 4) || !CspNativeBridge::isPtrValid(targetRefPtr + 8, 4)) return false;
+    uintptr_t p0 = *reinterpret_cast<const uintptr_t*>(base + 0x1D0);
+    if (!CspNativeBridge::isPtrValid(p0 + 0x30)) return false;
+
+    __try {
+        uintptr_t param1[2]{ p0, *reinterpret_cast<const uintptr_t*>(p0 + 0x30) };
+        InterlockedIncrement(reinterpret_cast<LONG*>(refPtr + 8));
+        InterlockedIncrement(reinterpret_cast<LONG*>(targetRefPtr + 8));
+
+        struct NativeLayerRef { uintptr_t ptr; uintptr_t ref; };
+        NativeLayerRef target{targetPtr, targetRefPtr};
+
+        using SelectFn = void*(*)(void*, void*, void*, void*);
+        reinterpret_cast<SelectFn>(selectFuncAddr)(
+            param1, &target, reinterpret_cast<void*>(static_cast<uintptr_t>(select ? 1 : 0)), nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 } // namespace
 
 bool CspNativeBridge::canCreateNativeFolder() const {
@@ -1038,36 +1073,21 @@ bool CspNativeBridge::selectNativeLayer(const NativeCspLayerInfo& layer, bool se
         }
     }
     if (addrLayerBase_ && addrSelectLayerFunc_ && layer.ptrRef) {
-        if (!isPtrValid(addrLayerBase_)) return false;
-
-        uintptr_t base = *reinterpret_cast<const uintptr_t*>(addrLayerBase_);
-        if (!isPtrValid(base + 0x1D8)) return false;
-
-        uintptr_t refPtr = *reinterpret_cast<const uintptr_t*>(base + 0x1D8);
-        if (!isPtrValid(refPtr + 8, 4) || !isPtrValid(layer.ptrRef + 8, 4)) return false;
-        uintptr_t param1[2]{};
-        param1[0] = *reinterpret_cast<const uintptr_t*>(base + 0x1D0);
-        if (!isPtrValid(param1[0] + 0x30)) return false;
-        param1[1] = *reinterpret_cast<const uintptr_t*>(param1[0] + 0x30);
-
-        InterlockedIncrement(reinterpret_cast<LONG*>(refPtr + 8));
-        InterlockedIncrement(reinterpret_cast<LONG*>(layer.ptrRef + 8));
-        struct NativeLayerRef { uintptr_t ptr; uintptr_t ref; };
-        NativeLayerRef target{layer.ptr, layer.ptrRef};
-
-        using SelectFn = void*(*)(void*, void*, void*, void*);
-        reinterpret_cast<SelectFn>(addrSelectLayerFunc_)(
-            param1, &target, reinterpret_cast<void*>(static_cast<uintptr_t>(select ? 1 : 0)), nullptr);
-        if (!select) return true;
-        NativeCspLayerInfo current{};
-        if (getCurrentLayer(current) && current.ptr == layer.ptr) return true;
+        if (safeInvokeSelectLayerFunc(addrLayerBase_, addrSelectLayerFunc_, layer.ptr, layer.ptrRef, select)) {
+            if (!select) return true;
+            NativeCspLayerInfo current{};
+            if (getCurrentLayer(current) && current.ptr == layer.ptr) return true;
+        }
     }
 
     // Use CSP's Select Upper/Lower Layer commands when the direct call cannot activate the layer.
+    // Temporarily opens any collapsed ancestor folders of target so command-walk can reach inside them,
+    // and restores original folder collapse states (plus original selection on failure)!
     if (select && selectUpCommandFallback_ && selectDownCommandFallback_) {
         auto all = listAllLayersRecursive();
         NativeCspLayerInfo cur{};
         if (!getCurrentLayer(cur) || all.empty()) return false;
+        const uintptr_t origPtr = cur.ptr;
         int curIdx = -1, tgtIdx = -1;
         for (int i = 0; i < static_cast<int>(all.size()); ++i) {
             if (all[i].ptr == cur.ptr) curIdx = i;
@@ -1076,25 +1096,68 @@ bool CspNativeBridge::selectNativeLayer(const NativeCspLayerInfo& layer, bool se
         if (tgtIdx < 0) return false;
         if (curIdx == tgtIdx) return true;
 
+        // Collect & temporarily expand any collapsed ancestor folders of `layer` (and `origPtr` for safe rollback)
+        std::vector<uintptr_t> tempOpenedFolders;
+        auto expandCollapsedAncestors = [&](uintptr_t startPtr) {
+            uintptr_t walkPtr = startPtr;
+            for (int depth = 0; depth < 24 && walkPtr != 0; ++depth) {
+                uintptr_t nextParent = 0;
+                for (const auto& node : all) {
+                    if (node.ptr == walkPtr) {
+                        nextParent = node.parentPtr;
+                        if (node.ptr != startPtr && node.isGroup && !node.isGroupOpen) {
+                            if (std::find(tempOpenedFolders.begin(), tempOpenedFolders.end(), node.ptr) == tempOpenedFolders.end()) {
+                                if (setNativeFolderOpen(node.ptr, true)) {
+                                    tempOpenedFolders.push_back(node.ptr);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                walkPtr = nextParent;
+            }
+        };
+        expandCollapsedAncestors(layer.ptr);
+        expandCollapsedAncestors(origPtr);
+
+        struct RestoreFoldersGuard {
+            const CspNativeBridge* bridge;
+            std::vector<uintptr_t>& folders;
+            ~RestoreFoldersGuard() {
+                for (auto it = folders.rbegin(); it != folders.rend(); ++it) {
+                    bridge->setNativeFolderOpen(*it, false);
+                }
+            }
+        } folderGuard{this, tempOpenedFolders};
+
         const bool goUp = (curIdx < 0) ? true : (curIdx < tgtIdx);
         const int maxSteps = static_cast<int>(all.size()) + 4;
-        auto tryWalk = [&](bool up) -> bool {
+        auto tryWalkTo = [&](uintptr_t targetPtr, bool up) -> bool {
             NativeCspLayerInfo current{};
             if (!getCurrentLayer(current)) return false;
+            if (current.ptr == targetPtr) return true;
             uintptr_t lastPtr = current.ptr;
             for (int step = 0; step < maxSteps; ++step) {
                 bool ok = up ? selectUpCommandFallback_() : selectDownCommandFallback_();
                 if (!ok) return false;
                 NativeCspLayerInfo now{};
                 if (!getCurrentLayer(now) || now.ptr == 0) return false;
-                if (now.ptr == layer.ptr) return true;
+                if (now.ptr == targetPtr) return true;
                 if (now.ptr == lastPtr) return false;
                 lastPtr = now.ptr;
             }
             return false;
         };
-        if (tryWalk(goUp)) return true;
-        return tryWalk(!goUp);
+        if (tryWalkTo(layer.ptr, goUp)) return true;
+        if (tryWalkTo(layer.ptr, !goUp)) return true;
+
+        // Failed to reach target: roll back to original active layer instead of leaving user on bottom Paper!
+        if (origPtr != 0) {
+            if (!tryWalkTo(origPtr, goUp)) {
+                tryWalkTo(origPtr, !goUp);
+            }
+        }
     }
     return false;
 }

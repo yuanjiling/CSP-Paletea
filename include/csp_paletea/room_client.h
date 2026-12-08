@@ -68,6 +68,7 @@ public:
     }
     bool isRemoteServerRoom() const { return isRemoteServer_.load(); }
     bool wasClosedByHost() const { return closedByHost_.load(); }
+    bool snapshotInProgress() const { return snapshotInProgress_.load(std::memory_order_acquire); }
     uint64_t hostToken() const { return hostToken_.load(); }
     uint32_t lastAppliedSeq() const { return lastSeq_.load(); }
     std::string roomName() const;
@@ -124,6 +125,7 @@ private:
     std::atomic<uint64_t>  connGen_{0};
     std::atomic<bool>      isRemoteServer_{false};
     std::atomic<bool>      closedByHost_{false};
+    std::atomic<bool>      snapshotInProgress_{false};
     std::mutex             closeConfirmMutex_;
     std::condition_variable closeConfirmCv_;
     std::atomic<uint8_t>   localUserId_{0};

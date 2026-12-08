@@ -2408,6 +2408,125 @@ int main() {
         nSrv.stop();
     }
 
+    // 41. Multi-step Liquify + consecutive Ctrl+Z on peer's layer (zero ghosting / doubled opacity!)
+    {
+        const uint16_t cw = 128, ch = 128;
+        SharedLayerUndoGuard guard;
+        std::vector<uint8_t> baseline(static_cast<size_t>(cw) * ch * 4, 0);
+
+        // Helper to paint a solid semi-transparent block (alpha=128) into a full buffer
+        auto makeRectBuf = [&](int bx, int by, int bw, int bh, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+            std::vector<uint8_t> buf(static_cast<size_t>(cw) * ch * 4, 0);
+            for (int y = by; y < by + bh; ++y) {
+                for (int x = bx; x < bx + bw; ++x) {
+                    const size_t off = (static_cast<size_t>(y) * cw + x) * 4;
+                    buf[off + 0] = r; buf[off + 1] = g; buf[off + 2] = b; buf[off + 3] = a;
+                }
+            }
+            return buf;
+        };
+
+        // 1. Peer B draws semi-transparent stroke S at A=(16,16,16x16), alpha=128
+        std::vector<uint8_t> remoteStroke = makeRectBuf(16, 16, 16, 16, 40, 80, 200, 128);
+        guard.recordRemoteRect(cw, ch, 0, 0, cw, ch, baseline, remoteStroke.data());
+        baseline = remoteStroke;
+
+        // 2. Artist A Liquify #1 shifts S from A=(16,16) -> B1=(24,16) (overlapping A!), undoProtectActive=false
+        std::vector<uint8_t> liq1 = makeRectBuf(24, 16, 16, 16, 40, 80, 200, 128);
+        std::vector<SharedLayerUndoGuard::RectPatch> dirty, restore;
+        guard.diffAndProtectLocalRead(cw, ch, 0, 0, cw, ch, false, false, liq1, baseline, dirty, restore);
+        EXPECT(!dirty.empty() && restore.empty(), "Liquify #1 syncs cleanly with zero restore ghosting");
+
+        // 3. Artist A Liquify #2 shifts B1=(24,16) -> B2=(40,16), undoProtectActive=false
+        std::vector<uint8_t> liq2 = makeRectBuf(40, 16, 16, 16, 40, 80, 200, 128);
+        dirty.clear(); restore.clear();
+        guard.diffAndProtectLocalRead(cw, ch, 0, 0, cw, ch, false, false, liq2, baseline, dirty, restore);
+        EXPECT(!dirty.empty() && restore.empty(), "Liquify #2 syncs cleanly with zero restore ghosting");
+
+        // 4. Ctrl+Z #1 undoes Liquify #2 -> CSP returns to B1=(24,16), undoProtectActive=true
+        std::vector<uint8_t> undo1 = makeRectBuf(24, 16, 16, 16, 40, 80, 200, 128);
+        dirty.clear(); restore.clear();
+        guard.diffAndProtectLocalRead(cw, ch, 0, 0, cw, ch, false, true, undo1, baseline, dirty, restore);
+        EXPECT(restore.empty(), "Ctrl+Z #1 (undo Liquify #2) produces ZERO ghost restore at A");
+        const size_t pxAOnly = (16u * cw + 16u) * 4u;
+        const size_t pxB2    = (16u * cw + 44u) * 4u;
+        EXPECT(baseline[pxAOnly + 3] == 0 && baseline[pxB2 + 3] == 0,
+               "After Ctrl+Z #1, both A-only and B2 are cleanly transparent (no double layer)");
+
+        // 5. Ctrl+Z #2 undoes Liquify #1 -> CSP returns to original A=(16,16), undoProtectActive=true
+        std::vector<uint8_t> undo2 = makeRectBuf(16, 16, 16, 16, 40, 80, 200, 128);
+        dirty.clear(); restore.clear();
+        guard.diffAndProtectLocalRead(cw, ch, 0, 0, cw, ch, false, true, undo2, baseline, dirty, restore);
+        EXPECT(restore.empty(), "Ctrl+Z #2 (undo Liquify #1) produces ZERO ghost restore");
+        EXPECT(baseline == remoteStroke, "After Ctrl+Z #2, baseline matches Peer B's original stroke bit-for-bit (exact alpha=128)");
+
+        // 6. Ctrl+Z #3 simulates a collateral CSP tile wipe of A=(16,16) -> remoteOwned WAS re-armed, so S is protected!
+        std::vector<uint8_t> wiped(static_cast<size_t>(cw) * ch * 4, 0);
+        dirty.clear(); restore.clear();
+        guard.diffAndProtectLocalRead(cw, ch, 0, 0, cw, ch, false, true, wiped, baseline, dirty, restore);
+        EXPECT(dirty.empty() && !restore.empty() && baseline == remoteStroke,
+               "Subsequent Ctrl+Z #3 still protects Peer B's restored stroke from collateral tile wipe");
+    }
+
+    // 42. Remote-server Host rejoin & CloseRoom safety (snapshotInProgress clears, __BASE_PREVIEW__ reclaimed)
+    {
+        MultiRoomServer mrs2;
+        MultiRoomServerConfig mcfg;
+        mcfg.port = 0;
+        std::string merr;
+        EXPECT(mrs2.start(mcfg, &merr), "Safety MultiRoomServer starts");
+        const uint16_t mport = mrs2.boundPort();
+
+        RoomClient host1, peer1;
+        EXPECT(host1.createRemoteRoom("127.0.0.1", mport, "HostSafe", "", 64, 64, "SafeRoom", false, &merr),
+               "Host creates remote room");
+        const std::string rid = host1.roomId();
+        const uint64_t hTok   = host1.hostToken();
+        EXPECT(!rid.empty() && hTok != 0, "Remote room assigned roomId & hostToken");
+
+        // Host creates __BASE_PREVIEW__ + active layer
+        LayerMeta prevMeta;
+        prevMeta.name = "底稿参考";
+        prevMeta.treePath = "__BASE_PREVIEW__";
+        prevMeta.allowOthersEdit = false;
+        EXPECT(host1.sendCreateLayerFull(prevMeta), "Host creates __BASE_PREVIEW__");
+
+        LayerMeta actMeta;
+        actMeta.name = "线稿层";
+        actMeta.treePath = "0:线稿层";
+        actMeta.allowOthersEdit = true;
+        EXPECT(host1.sendCreateLayerFull(actMeta), "Host creates active layer");
+        EXPECT(waitUntil([&]() { return host1.getLayerList().size() == 2 && !host1.snapshotInProgress(); }),
+               "Host sees 2 layers and snapshotInProgress is false");
+
+        EXPECT(peer1.connectToRoom("127.0.0.1", mport, "PeerSafe", "", &merr, false, rid, 0),
+               "Peer joins remote room");
+        EXPECT(waitUntil([&]() { return peer1.getLayerList().size() == 3 && !peer1.snapshotInProgress(); }),
+               "Peer finished snapshot cleanly (snapshotInProgress == false)");
+
+        // Host temporarily leaves, then returns with hostToken -> must reclaim BOTH __BASE_PREVIEW__ and active layer
+        host1.disconnect();
+        EXPECT(!host1.snapshotInProgress(), "snapshotInProgress cleared on disconnect");
+
+        RoomClient hostBack;
+        EXPECT(hostBack.connectToRoom("127.0.0.1", mport, "HostSafe", "", &merr, false, rid, hTok),
+               "Host rejoins remote room with hostToken");
+        EXPECT(waitUntil([&]() {
+            if (hostBack.snapshotInProgress()) return false;
+            bool prevOwned = false, actOwned = false;
+            for (const auto& m : hostBack.getLayerList()) {
+                if (m.treePath == "__BASE_PREVIEW__" && m.ownerUserId == hostBack.localUserId()) prevOwned = true;
+                if (m.name == "线稿层" && m.ownerUserId == hostBack.localUserId()) actOwned = true;
+            }
+            return hostBack.isHost() && prevOwned && actOwned;
+        }), "Returning Host reclaimed __BASE_PREVIEW__ and active layer cleanly with snapshot complete");
+
+        EXPECT(hostBack.sendCloseRoomAndWait(1500), "Returning Host closes room with server confirmation");
+        hostBack.disconnect();
+        peer1.disconnect();
+        mrs2.stop();
+    }
+
     std::cout << "=== ALL TESTS PASSED! ===\n";
     return 0;
 }

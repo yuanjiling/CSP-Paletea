@@ -455,7 +455,19 @@ bool TeaDrawWindow::create(HINSTANCE hInst, const UILaunchOptions& opts) {
         createOnRemoteServer_  = loadSavedCreateOnRemoteServer();
 
         SetWindowTextW(editNick_, savedNick.c_str());
-        SetWindowTextW(editHost_, savedHost.c_str());
+        // Migrate legacy savedHost (which previously stripped :port into savedPort) to full single-box address
+        std::wstring joinBoxText = savedHost;
+        if (!savedHost.empty()) {
+            std::string hTmp, ridTmp;
+            uint16_t pTmp = 0;
+            parseRoomAddress(wideToUtf8(savedHost), hTmp, pTmp, ridTmp);
+            if (!hTmp.empty() && pTmp == 0 && savedPort > 0) {
+                std::string full = hTmp + ":" + std::to_string(savedPort) +
+                                   (ridTmp.empty() ? "" : ("/" + ridTmp));
+                joinBoxText = utf8ToWide(full);
+            }
+        }
+        SetWindowTextW(editHost_, joinBoxText.c_str());
         SetWindowTextW(editPort_, std::to_wstring(savedPort).c_str());
         updateControlVisibility();
     } else {
@@ -733,8 +745,8 @@ void TeaDrawWindow::createControls() {
     btnTabJoin_     = makeBtn(L"加入房间", ID_TAB_JOIN);
     editNick_       = makeEdit(L"", 0, ID_EDIT_NICK);
     SendMessageW(editNick_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"昵称"));
-    editHost_         = makeEdit(L"127.0.0.1", 0, ID_EDIT_HOST);
-    SendMessageW(editHost_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"IP/域名:端口[/房间号]"));
+    editHost_         = makeEdit(L"127.0.0.1:27750", 0, ID_EDIT_HOST);
+    SendMessageW(editHost_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"粘贴房主复制的地址 (IP/域名:端口/房间号)"));
     editPort_         = makeEdit(L"27750", ES_NUMBER, ID_EDIT_PORT);
     SendMessageW(editPort_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"本地端口"));
     editPassword_     = makeEdit(L"", ES_PASSWORD, ID_EDIT_PASSWORD);
@@ -787,7 +799,7 @@ void TeaDrawWindow::updateControlVisibility() {
         ShowWindow(btnTabJoin_,       conn ? SW_HIDE : SW_SHOW);
         ShowWindow(editNick_,         conn ? SW_HIDE : SW_SHOW);
         ShowWindow(editHost_,         showJoin ? SW_SHOW : SW_HIDE);
-        ShowWindow(editPort_,         (showJoin || showCreateLocal) ? SW_SHOW : SW_HIDE);
+        ShowWindow(editPort_,         showCreateLocal ? SW_SHOW : SW_HIDE);
         ShowWindow(editPassword_,     conn ? SW_HIDE : SW_SHOW);
         ShowWindow(btnCreateMode_,    showCreate ? SW_SHOW : SW_HIDE);
         ShowWindow(editCreateServer_, showCreateServer ? SW_SHOW : SW_HIDE);
@@ -919,10 +931,8 @@ void TeaDrawWindow::layoutControls(int w, int h) {
                 MoveWindow(btnPrimaryGo_,  inX, S(216), inW, S(32), TRUE);
             }
         } else {
-            int portW = S(58);
             MoveWindow(editNick_,     inX, S(88), inW, S(24), TRUE);
-            MoveWindow(editHost_,     inX, S(136), inW - portW - gap, S(24), TRUE);
-            MoveWindow(editPort_,     inX + inW - portW, S(136), portW, S(24), TRUE);
+            MoveWindow(editHost_,     inX, S(136), inW, S(24), TRUE);
             MoveWindow(editPassword_, inX, S(184), inW, S(24), TRUE);
             MoveWindow(btnPrimaryGo_, inX, S(218), inW, S(32), TRUE);
         }
@@ -1203,7 +1213,7 @@ void TeaDrawWindow::paintBackgroundAndCards(HDC hdc, int w, int h) {
                     DrawTextW(memDC, hint.c_str(), -1, &noteRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 } else {
                     drawLabel(inX, S(71),  L"昵称");
-                    drawLabel(inX, S(119), L"房间地址 (IP/域名:端口)");
+                    drawLabel(inX, S(119), L"房间地址 (直接粘贴房主地址)");
                     drawLabel(inX, S(167), L"房间密码 (选填)");
                     if (!toastText_.empty()) {
                         RECT noteRc{inX, S(252), inX + inW, h - S(6)};
@@ -1540,6 +1550,19 @@ bool TeaDrawWindow::isCspForegroundForOverlay() const {
 void TeaDrawWindow::requestViewportTransformRefresh() {
     if (!compactMode_ || !client_.isConnected()) return;
     if (!CspDirectRasterBridge::instance().isViewportBridgeReady()) return;
+    // Plan A: Zero CSP main-thread contention while actively holding pen/mouse down drawing a stroke!
+    // (Allow refresh during Space+Drag or Middle-Button panning so peer cursor stays locked to canvas.)
+    const bool lbtnDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+    if (lbtnDown) {
+        const bool panning = ((GetAsyncKeyState(VK_SPACE) & 0x8000) != 0) ||
+                             ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+        if (!panning) {
+            CspViewportTransform cachedVp{};
+            if (CspDirectRasterBridge::instance().getLatestViewportTransform(cachedVp) && cachedVp.valid) {
+                return;
+            }
+        }
+    }
     const uint64_t nowTick = GetTickCount64();
     if (nowTick - lastViewportRefreshTick_ < 50ULL) return;
     if (viewportRefreshInFlight_.exchange(true, std::memory_order_acq_rel)) return;
@@ -1605,7 +1628,7 @@ void TeaDrawWindow::setCursorAnimTimer(bool active) {
     }
     if (active) {
         if (!cursorAnimTimerActive_) {
-            SetTimer(hwnd_, kTimerCursorAnimId, 16, nullptr); // 60fps on-demand smooth cursor animation
+            SetTimer(hwnd_, kTimerCursorAnimId, 33, nullptr); // 30fps smooth cursor animation (low DWM overhead)
             cursorAnimTimerActive_ = true;
         }
     } else if (cursorAnimTimerActive_) {
@@ -1944,7 +1967,8 @@ void TeaDrawWindow::renderCursorOverlayLayered(const RECT& overlayRc, const CspV
     if (!wasVisible) {
         ShowWindow(cursorOverlayHwnd_, SW_SHOWNOACTIVATE);
     }
-    if (!wasVisible || (nowTick - lastOverlayRaiseTick_) >= 500ULL) {
+    if (!wasVisible || ((nowTick - lastOverlayRaiseTick_) >= 500ULL &&
+                        (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)) {
         lastOverlayRaiseTick_ = nowTick;
         SetWindowPos(cursorOverlayHwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
@@ -2004,11 +2028,26 @@ void TeaDrawWindow::sendLocalCspCursorIfMoved() {
     if (!compactMode_ || !client_.isConnected()) return;
 
     const uint64_t nowTick = GetTickCount64();
-    const bool drawing = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+    const SHORT lbtnRaw    = GetAsyncKeyState(VK_LBUTTON);
+    const bool drawing     = ((lbtnRaw & 0x8000) != 0);
+    const bool clickedSinceLast = ((lbtnRaw & 0x0001) != 0);
+    if ((drawing || clickedSinceLast) && isCspForegroundForOverlay()) {
+        HWND fg = GetForegroundWindow();
+        if (fg != hwnd_ && (!hwnd_ || !IsChild(hwnd_, fg))) {
+            CspProcessBridge::instance().recordDirectCanvasEdit();
+            if (!drawing && clickedSinceLast && directRasterMode_ && !wasPenDownOnCanvas_) {
+                // Quick tap (<33ms) or Transform/Liquify dialog click inside CSP:
+                // clear undo-protection immediately and trigger a prompt full sweep!
+                needFullSweepAfterStroke_ = true;
+                fullSweepDueTick_         = nowTick + 120ULL;
+            }
+        }
+    }
 
     // Direction A: Instant pen-up edge trigger (0~33ms response, zero contention while drawing!)
     if (!drawing && wasPenDownOnCanvas_) {
         wasPenDownOnCanvas_ = false;
+        wasLButtonDownForDefer_ = false;
         CspProcessBridge::instance().recordDirectCanvasEdit();
         if (directRasterMode_) {
             needFullSweepAfterStroke_ = true;
@@ -2016,6 +2055,14 @@ void TeaDrawWindow::sendLocalCspCursorIfMoved() {
             pollActiveNativeLayerDirect(true);
             retryFailedRemoteWritesDirect();
         }
+    } else if (!drawing && wasLButtonDownForDefer_) {
+        wasLButtonDownForDefer_ = false;
+        if (directRasterMode_) {
+            retryFailedRemoteWritesDirect();
+        }
+    }
+    if (drawing) {
+        wasLButtonDownForDefer_ = true;
     }
 
     if (!isCspForegroundForOverlay()) return;
@@ -2157,10 +2204,18 @@ void TeaDrawWindow::syncNativeCspLayers() {
                 ++pendingRemoteLayersToCreateInCsp_;
                 CspProcessBridge::instance().runOnCspMainThread([roomLayerId = rl.layerId]() {
                     auto& native = CspNativeBridge::instance();
-                    NativeCspLayerInfo previous{};
-                    native.getCurrentLayer(previous);
-                    native.createNativeLayer();
-                    restoreNativeLayerSelection(native, previous, roomLayerId);
+                    auto& direct = CspDirectRasterBridge::instance();
+                    auto doCreate = [&]() {
+                        NativeCspLayerInfo previous{};
+                        native.getCurrentLayer(previous);
+                        native.createNativeLayer();
+                        restoreNativeLayerSelection(native, previous, roomLayerId);
+                    };
+                    if (direct.isReady()) {
+                        direct.runWithoutCspUndoOnMainThread(doCreate);
+                    } else {
+                        doCreate();
+                    }
                 });
             }
         }
@@ -2401,11 +2456,11 @@ void TeaDrawWindow::importExistingProjectLayersToRoom(uint16_t cw, uint16_t ch) 
         }
         if (writable.empty()) return;
 
-        // Memory budget guard: on huge .clip projects (e.g. 5000x7072 x 25 layers),
-        // import ONLY the active layer live + 1 paced 512x512-chunked flattened read-only preview of all
-        // other visible raster layers (< 350 MB RAM, ZERO crash!), while lazily binding any other layer on edit!
+        // Memory budget guard: allow up to 24 layers & 1 GB uncompressed RGBA for full native layer sync
+        // (covers typical multi-person tea-party .clip projects like 4000x4000 x 10-16 layers or 2000x2000 x 24 layers!),
+        // while truly massive commercial projects (e.g. 5000x7072 x 25+ layers) safely fall back to paced __BASE_PREVIEW__.
         const uint64_t layerBytes = static_cast<uint64_t>(cw) * ch * 4ULL;
-        const bool isLargeProject = (writable.size() > 6 || (writable.size() * layerBytes) > 160ULL * 1024ULL * 1024ULL);
+        const bool isLargeProject = (writable.size() > 24 || (writable.size() * layerBytes) > 1024ULL * 1024ULL * 1024ULL);
         writeUiLog("importExisting: total=" + std::to_string(allLayers.size()) +
                    " writable=" + std::to_string(writable.size()) +
                    " largeMode=" + std::to_string(isLargeProject ? 1 : 0));
@@ -2599,9 +2654,11 @@ void TeaDrawWindow::pumpNextBasePreviewSlice() {
         return;
     }
 
+    const uint64_t previewSessionGen = directSessionGen_.load(std::memory_order_acquire);
     // Read ONLY 1 visible layer's tight bbox per CSP main-thread slice (~5-15ms), yielding back to CSP between layers!
-    CspProcessBridge::instance().runOnCspMainThread([this, nextSrc, cw, ch]() {
-        if (!directRasterMode_ || !client_.isConnected() || !previewBuildActive_.load()) {
+    CspProcessBridge::instance().runOnCspMainThread([this, previewSessionGen, nextSrc, cw, ch]() {
+        if (previewSessionGen != directSessionGen_.load(std::memory_order_acquire) ||
+            !directRasterMode_ || !client_.isConnected() || !previewBuildActive_.load()) {
             previewBuildActive_.store(false, std::memory_order_release);
             return;
         }
@@ -2678,15 +2735,27 @@ void TeaDrawWindow::pumpNextInitialUpload() {
 
     uint32_t nextRid = 0;
     uintptr_t nextPtr = 0;
+    size_t remainingAfter = 0;
     {
         std::lock_guard<std::mutex> lk(sendQueueMutex_);
         if (initialUploadQueue_.empty()) {
             initialUploadInFlight_.store(false, std::memory_order_release);
+            if (hwnd_ && IsWindow(hwnd_)) {
+                auto* msg = new std::string("已同步");
+                PostMessageW(hwnd_, WM_APP_STATUS_TEXT, 0, reinterpret_cast<LPARAM>(msg));
+            }
             return;
         }
         nextRid = initialUploadQueue_.front().first;
         nextPtr = initialUploadQueue_.front().second;
         initialUploadQueue_.pop_front();
+        remainingAfter = initialUploadQueue_.size();
+    }
+    if (hwnd_ && IsWindow(hwnd_)) {
+        auto* msg = new std::string(remainingAfter > 0
+            ? ("正在同步底稿图层 (剩余 " + std::to_string(remainingAfter + 1) + " 层)...")
+            : "正在同步底稿图层...");
+        PostMessageW(hwnd_, WM_APP_STATUS_TEXT, 0, reinterpret_cast<LPARAM>(msg));
     }
     uploadInitialNativeLayerPixels(nextRid, nextPtr, client_.canvasWidth(), client_.canvasHeight());
 }
@@ -2791,6 +2860,8 @@ void TeaDrawWindow::directSendWorkerLoop() {
 
 void TeaDrawWindow::syncDirectNativeLayers() {
     if (!directRasterMode_ || !client_.isConnected()) return;
+    // Never prune/bind/mutate native CSP layers while a multi-packet snapshot is half-received over WAN!
+    if (client_.snapshotInProgress()) return;
     const uint16_t cw = client_.canvasWidth();
     const uint16_t ch = client_.canvasHeight();
     if (cw == 0 || ch == 0) return;
@@ -2799,7 +2870,7 @@ void TeaDrawWindow::syncDirectNativeLayers() {
     auto roomLayers = client_.getLayerList();
 
     // Plan B: When a CSP peer joins a room WITHOUT an attached .clip project file,
-    // wait a short 450ms grace window for ProjectFileBegin, then automatically generate & open
+    // wait a short 900ms grace window for ProjectFileBegin, then automatically generate & open
     // a brand-new clean transparent W x H canvas tab directly inside the running CSP!
     // This guarantees exact resolution match, protects any personal WIP tab, and allows Ctrl+S -> .clip!
     if (myUid != 0 && myUid != client_.hostUserId() &&
@@ -2811,53 +2882,20 @@ void TeaDrawWindow::syncDirectNativeLayers() {
             alreadyHasBound = !roomToDirect_.empty();
         }
         if (!alreadyHasBound) {
-            if (joinConnectedTick_ != 0 && (GetTickCount64() - joinConnectedTick_) < 450ULL) {
-                return;
-            }
-
-            // Feature A: Auto-match an already-open local .clip project (e.g. sent earlier via QQ/WeChat!)
-            // Requires exact W x H match AND matching custom layer treePath (or >= 2 matching treePaths),
-            // so a random unrelated blank canvas NEVER false-matches!
-            uint32_t curW = 0, curH = 0;
-            uintptr_t curRoot = CspNativeBridge::instance().getCurrentDocumentRootPtr();
-            if (curRoot != 0 &&
-                CspNativeBridge::instance().getCurrentCanvasSize(curW, curH) &&
-                curW == cw && curH == ch) {
-                auto localAll = CspNativeBridge::instance().listAllLayersRecursive();
-                int matchedPaths = 0;
-                int matchedCustom = 0;
-                for (const auto& rl : roomLayers) {
-                    if (rl.treePath.empty() || rl.treePath == "__BASE_PREVIEW__") continue;
-                    for (const auto& nl : localAll) {
-                        if (!nl.isGroup && nl.treePath == rl.treePath) {
-                            ++matchedPaths;
-                            if (!isDefaultCspLayerName(nl.nameUtf8) || rl.treePath.find('/') != std::string::npos) {
-                                ++matchedCustom;
-                            }
-                            break;
-                        }
-                    }
-                }
-                if (matchedCustom >= 1 || matchedPaths >= 2) {
-                    matchedLocalClipProject_ = true;
-                    autoOpenedBlankCanvas_   = true;
-                    {
-                        std::lock_guard<std::mutex> lk(directSyncMutex_);
-                        boundDocRootPtr_ = curRoot;
-                    }
-                    writeUiLog("autoMatchLocalClip: matchedPaths=" + std::to_string(matchedPaths) +
-                               " custom=" + std::to_string(matchedCustom) + " -> 1:1 local bind (0MB transfer)!");
-                    lastSyncText_ = "已匹配本地工程";
-                    toastText_    = "已匹配本地工程";
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                }
-            }
-
-            if (!autoOpenedBlankCanvas_) {
-                if (autoOpenBlankCanvasInCsp(cw, ch)) {
+            // Check local .clip match IMMEDIATELY (0ms wait if the friend already opened the same .clip from QQ!)
+            if (tryMatchOpenLocalClip(cw, ch, roomLayers)) {
+                // Matched 1:1 to open .clip!
+            } else {
+                if (joinConnectedTick_ != 0 && (GetTickCount64() - joinConnectedTick_) < 900ULL) {
                     return;
                 }
-                autoOpenedBlankCanvas_ = true;
+                // Re-check once more after grace window (in case roomLayers finished arriving right after Welcome)
+                if (!tryMatchOpenLocalClip(cw, ch, roomLayers)) {
+                    if (autoOpenBlankCanvasInCsp(cw, ch)) {
+                        return;
+                    }
+                    autoOpenedBlankCanvas_ = true;
+                }
             }
         }
     }
@@ -2895,10 +2933,11 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                 docReady = true;
             }
         } else if (CspNativeBridge::instance().getCurrentCanvasSize(curW, curH) &&
-                   curW == cw && curH == ch) {
+                   curW == cw && curH == ch &&
+                   curRoot != 0 && curRoot != preAutoOpenDocRootPtr_) {
             auto allNow = CspNativeBridge::instance().listAllLayersRecursive();
             for (const auto& rl : roomLayers) {
-                if (rl.treePath.empty()) continue;
+                if (rl.treePath.empty() || rl.treePath == "__BASE_PREVIEW__") continue;
                 for (const auto& nl : allNow) {
                     if (nl.treePath == rl.treePath) {
                         docReady = true;
@@ -2906,6 +2945,10 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                     }
                 }
                 if (docReady) break;
+            }
+            if (!docReady && allNow.size() >= 2) {
+                // CSP already switched to a brand-new multi-layer document with exact W x H!
+                docReady = true;
             }
         }
         const uint64_t timeoutMs = waitingForBlankCanvas_ ? 10000ULL : 15000ULL;
@@ -2955,6 +2998,7 @@ void TeaDrawWindow::syncDirectNativeLayers() {
             });
             toastText_ = "画布已就绪";
         } else {
+            if (docReady) matchedLocalClipProject_ = true;
             toastText_ = docReady ? "工程已打开" : "打开超时，已切换普通同步";
         }
     }
@@ -2999,36 +3043,44 @@ void TeaDrawWindow::syncDirectNativeLayers() {
 
     // Prune any room layers that were already deleted from the room (by us or by another peer).
     // P1 #3: If a REMOTE peer deleted a layer (i.e. NOT in locallyDeletedRoomLayers_), delete/clear it in our CSP too!
+    // Safety guard: NEVER prune when roomLayers is empty (e.g. transient disconnect/snapshot reset)!
     std::vector<std::pair<uintptr_t, uintptr_t>> remoteDeletedNativeLayers;
     uintptr_t boundDocSnapForSync = 0;
+    const uint64_t syncSessionGen = directSessionGen_.load(std::memory_order_acquire);
     {
         std::unordered_set<uint32_t> activeRoomIds;
         for (const auto& rl : roomLayers) activeRoomIds.insert(rl.layerId);
         std::lock_guard<std::mutex> lk(directSyncMutex_);
         boundDocSnapForSync = boundDocRootPtr_;
-        for (auto it = roomToDirect_.begin(); it != roomToDirect_.end(); ) {
-            if (activeRoomIds.find(it->first) == activeRoomIds.end()) {
-                if (locallyDeletedRoomLayers_.count(it->first) == 0 && it->second.nativePtr != 0) {
-                    remoteDeletedNativeLayers.push_back({it->second.nativePtr, it->second.nativeCtrl});
+        if (!activeRoomIds.empty()) {
+            for (auto it = roomToDirect_.begin(); it != roomToDirect_.end(); ) {
+                if (activeRoomIds.find(it->first) == activeRoomIds.end()) {
+                    if (locallyDeletedRoomLayers_.count(it->first) == 0 && it->second.nativePtr != 0) {
+                        remoteDeletedNativeLayers.push_back({it->second.nativePtr, it->second.nativeCtrl});
+                    }
+                    directPtrToRoom_.erase(it->second.nativePtr);
+                    it = roomToDirect_.erase(it);
+                } else {
+                    ++it;
                 }
-                directPtrToRoom_.erase(it->second.nativePtr);
-                it = roomToDirect_.erase(it);
-            } else {
-                ++it;
             }
-        }
-        for (auto it = locallyDeletedRoomLayers_.begin(); it != locallyDeletedRoomLayers_.end(); ) {
-            if (activeRoomIds.find(*it) == activeRoomIds.end()) it = locallyDeletedRoomLayers_.erase(it);
-            else ++it;
-        }
-        for (auto it = deferredUndoRestoreLayers_.begin(); it != deferredUndoRestoreLayers_.end(); ) {
-            if (activeRoomIds.find(*it) == activeRoomIds.end()) it = deferredUndoRestoreLayers_.erase(it);
-            else ++it;
+            for (auto it = locallyDeletedRoomLayers_.begin(); it != locallyDeletedRoomLayers_.end(); ) {
+                if (activeRoomIds.find(*it) == activeRoomIds.end()) it = locallyDeletedRoomLayers_.erase(it);
+                else ++it;
+            }
+            for (auto it = deferredUndoRestoreLayers_.begin(); it != deferredUndoRestoreLayers_.end(); ) {
+                if (activeRoomIds.find(*it) == activeRoomIds.end()) it = deferredUndoRestoreLayers_.erase(it);
+                else ++it;
+            }
         }
     }
 
     if (!remoteDeletedNativeLayers.empty()) {
-        CspProcessBridge::instance().runOnCspMainThread([remoteDeletedNativeLayers, boundDocSnapForSync, cw, ch]() {
+        CspProcessBridge::instance().runOnCspMainThread([this, syncSessionGen, remoteDeletedNativeLayers, boundDocSnapForSync, cw, ch]() {
+            if (syncSessionGen != directSessionGen_.load(std::memory_order_acquire) ||
+                !directRasterMode_ || !client_.isConnected()) {
+                return;
+            }
             auto& native = CspNativeBridge::instance();
             auto& direct = CspDirectRasterBridge::instance();
             if (boundDocSnapForSync != 0 && native.getCurrentDocumentRootPtr() != boundDocSnapForSync) {
@@ -3258,12 +3310,12 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                             if (!readFullTreeNode(nIt->second.first, sIdx, sDepth, curParentPtr)) continue;
                             if (curParentPtr == wantParentPtr) continue;
 
+                            configureFolderOpenStates(nIt->second.first, wantParentPtr);
+
                             NativeCspLayerInfo sel{};
                             sel.ptr    = nIt->second.first;
                             sel.ptrRef = nIt->second.second;
                             if (!native.selectNativeLayer(sel, true)) continue;
-
-                            configureFolderOpenStates(sel.ptr, wantParentPtr);
 
                             for (int step = 0; step < 32 && budget > 0; ++step) {
                                 int curIdx = -1, curDepth = -1;
@@ -3310,12 +3362,12 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                             size_t curIdx = static_cast<size_t>(posIt - curOrd.begin());
                             if (curIdx == targetIdx) break;
 
+                            configureFolderOpenStates(nIt->second.first, wantParentPtr);
+
                             NativeCspLayerInfo sel{};
                             sel.ptr    = nIt->second.first;
                             sel.ptrRef = nIt->second.second;
                             if (!native.selectNativeLayer(sel, true)) break;
-
-                            configureFolderOpenStates(sel.ptr, wantParentPtr);
 
                             int idxBefore = -1, depBefore = -1;
                             uintptr_t parBefore = 0;
@@ -3334,12 +3386,13 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                         }
                     }
 
-                    // Restore original folder open/closed states & previously selected layer
-                    for (const auto& fo : savedFolderOpen) {
-                        native.setNativeFolderOpen(fo.first, fo.second);
-                    }
+                    // Restore previously selected layer FIRST (while folders are still accessible),
+                    // then restore original folder open/closed states!
                     if (hadPrev) {
                         native.selectNativeLayer(prevLayer, true);
+                    }
+                    for (const auto& fo : savedFolderOpen) {
+                        native.setNativeFolderOpen(fo.first, fo.second);
                     }
                 });
 
@@ -3380,19 +3433,30 @@ void TeaDrawWindow::syncDirectNativeLayers() {
         const uint64_t metaNowTick = GetTickCount64();
         {
             std::lock_guard<std::mutex> lk(directSyncMutex_);
-            // On the Host (owner of __BASE_PREVIEW__), never create a native CSP duplicate since Host already has the full project!
-            // On a joining CSP peer (without .clip), DO create it as a real bottom reference raster layer so they see Host's full artwork!
+            // On the Host (owner of __BASE_PREVIEW__, or returning Host with hostUserId), NEVER create a native CSP
+            // duplicate since Host already has the full multi-layer project!
+            // On a joining CSP peer (without .clip), DO create it as a real bottom reference raster layer.
+            const bool isRoomHost = (myUid != 0 && myUid == client_.hostUserId());
             if ((rl.treePath == "__BASE_PREVIEW__" &&
                  (rl.ownerUserId == myUid ||
+                  isRoomHost ||
                   projectFileIncoming_.load(std::memory_order_acquire) ||
                   matchedLocalClipProject_)) ||
                 skipNativeRoomLayers_.count(rl.layerId) > 0) {
                 bool firstSeen = skipNativeRoomLayers_.insert(rl.layerId).second;
-                if (firstSeen && rl.ownerUserId == myUid) {
-                    // Kick off paced 1-layer-per-slice base preview composite on Host!
-                    // (Run outside directSyncMutex_ immediately below)
-                    alreadyBound = true;
-                    metaPtr = 1; // sentinel: trigger startPacedBasePreviewBuild
+                if (firstSeen && (rl.ownerUserId == myUid || isRoomHost)) {
+                    // Only build/upload preview if importExisting queued preview sources (NEVER overwrite on Host rejoin!)
+                    bool hasPreviewSources = false;
+                    {
+                        std::lock_guard<std::mutex> plk(sendQueueMutex_);
+                        hasPreviewSources = !previewSourceQueue_.empty();
+                    }
+                    if (hasPreviewSources) {
+                        alreadyBound = true;
+                        metaPtr = 1; // sentinel: trigger startPacedBasePreviewBuild
+                    } else {
+                        continue;
+                    }
                 } else {
                     continue;
                 }
@@ -3491,12 +3555,20 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                            " vis=" + std::to_string(targetVis ? 1 : 0) +
                            " folder=" + std::to_string(isMetaFolder ? 1 : 0));
             }
-            CspProcessBridge::instance().runOnCspMainThread([metaPtr, metaCtrl, isMetaFolder, needVisUpdate, targetVis,
+            CspProcessBridge::instance().runOnCspMainThread([this, syncSessionGen, boundDocSnapForSync,
+                                                             metaPtr, metaCtrl, isMetaFolder, needVisUpdate, targetVis,
                                                              needOpUpdate, targetOp, needBlendUpdate, targetBm,
                                                              needClipUpdate, targetClip, needLockUpdate, targetLock,
                                                              needMaskVisUpd, targetMaskV, needNameUpdate, targetName]() {
+                if (syncSessionGen != directSessionGen_.load(std::memory_order_acquire) ||
+                    !directRasterMode_ || !client_.isConnected()) {
+                    return;
+                }
                 auto& direct = CspDirectRasterBridge::instance();
                 auto& native = CspNativeBridge::instance();
+                if (boundDocSnapForSync != 0 && native.getCurrentDocumentRootPtr() != boundDocSnapForSync) {
+                    return;
+                }
                 if (needVisUpdate) {
                     direct.setNativeLayerVisibleOnMainThread(metaPtr, metaCtrl, targetVis);
                 }
@@ -3785,16 +3857,22 @@ void TeaDrawWindow::syncDirectNativeLayers() {
             }
         }
 
+        // Defer creating another peer's native layer while the user is actively holding LBUTTON drawing a stroke
+        // (checked both here to avoid wasted main-thread posts and again inside the main-thread lambda!)
+        const bool isOwnLayer = (rl.ownerUserId == myUid);
+        if (!isOwnLayer && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+            continue;
+        }
+
         // Otherwise, bind first own layer to current native raster layer, OR create a new native CSP layer/folder!
         bool bindExistingFirstOwn = false;
         {
             std::lock_guard<std::mutex> lk(directSyncMutex_);
             creatingNativeForRoom_.insert(rl.layerId);
-            bindExistingFirstOwn = (!rl.isFolder && rl.ownerUserId == myUid && roomToDirect_.empty());
+            bindExistingFirstOwn = (!rl.isFolder && isOwnLayer && roomToDirect_.empty());
         }
 
         uint32_t targetRid       = rl.layerId;
-        bool isOwnLayer          = (rl.ownerUserId == myUid);
         bool isFolderLayer       = rl.isFolder;
         uint32_t targetParentRid = rl.parentLayerId;
         bool initVis             = rl.visible;
@@ -3848,17 +3926,56 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                 }
             }
 
+            // 1b. Exact custom name match for returning Host/peer when treePath sibling index shifted
+            if (!gotBound && isOwnLayer && !roomName.empty() &&
+                !(isFolderLayer ? isDefaultCspFolderName(roomName) : isDefaultCspLayerName(roomName))) {
+                auto allLayers = native.listAllLayersRecursive();
+                std::lock_guard<std::mutex> lk(directSyncMutex_);
+                for (const auto& l : allLayers) {
+                    if (l.isGroup == isFolderLayer && !isPaperLayerName(l.nameUtf8) && l.nameUtf8 == roomName &&
+                        directPtrToRoom_.find(l.ptr) == directPtrToRoom_.end() &&
+                        (isFolderLayer || direct.isWritableRasterLayer(l.ptr, cw, ch))) {
+                        boundInfo       = l;
+                        gotBound        = true;
+                        boundByTreePath = true;
+                        break;
+                    }
+                }
+            }
+
             if (!gotBound && bindExistingFirstOwn) {
                 uintptr_t skipPaperPtr = 0;
                 {
                     std::lock_guard<std::mutex> lk(directSyncMutex_);
                     skipPaperPtr = autoPaperLayerPtr_;
                 }
+                // Canvas-protection guard: ONLY bind an existing CSP layer via bindExistingFirstOwn if that
+                // CSP layer is EMPTY (or room layer has zero pixels) — NEVER hijack & overwrite an unrelated
+                // non-empty artwork layer in a user's existing .clip project!
+                auto isLayerBlankOrRoomEmpty = [&](uintptr_t layerPtr) -> bool {
+                    int exL = 0, exT = 0, exR = 0, exB = 0;
+                    if (direct.getNativeLayerExtentRect(layerPtr, cw, ch, exL, exT, exR, exB) &&
+                        (exR <= exL || exB <= exT)) {
+                        return true; // Native CSP layer is blank -> safe to bind
+                    }
+                    bool roomHasPixels = false;
+                    client_.withCanvas([&](const CanvasEngine& eng) {
+                        if (const Layer* rlObj = eng.findLayer(targetRid)) {
+                            const uint32_t* p32 = reinterpret_cast<const uint32_t*>(rlObj->rgba.data());
+                            const size_t nPx = rlObj->rgba.size() / 4;
+                            for (size_t i = 0; i < nPx; ++i) {
+                                if ((p32[i] >> 24) != 0) { roomHasPixels = true; break; }
+                            }
+                        }
+                    });
+                    return !roomHasPixels;
+                };
                 NativeCspLayerInfo cur{};
                 if (native.getCurrentLayer(cur) && cur.ptr != skipPaperPtr &&
                     !cur.isGroup &&
                     !isPaperLayerName(cur.nameUtf8) &&
-                    direct.isWritableRasterLayer(cur.ptr, cw, ch)) {
+                    direct.isWritableRasterLayer(cur.ptr, cw, ch) &&
+                    isLayerBlankOrRoomEmpty(cur.ptr)) {
                     boundInfo = cur;
                     gotBound  = true;
                 } else {
@@ -3867,7 +3984,8 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                         if (allLayers[i].ptr != skipPaperPtr &&
                             !allLayers[i].isGroup &&
                             !isPaperLayerName(allLayers[i].nameUtf8) &&
-                            direct.isWritableRasterLayer(allLayers[i].ptr, cw, ch)) {
+                            direct.isWritableRasterLayer(allLayers[i].ptr, cw, ch) &&
+                            isLayerBlankOrRoomEmpty(allLayers[i].ptr)) {
                             boundInfo = allLayers[i];
                             gotBound  = true;
                             break;
@@ -4141,6 +4259,28 @@ void TeaDrawWindow::applyRemoteDirtyRectsToDirectCsp() {
     auto rects = client_.consumeRemoteDirtyRects();
     if (rects.empty()) return;
 
+    // Plan A: While the local user is actively holding pen/mouse down drawing in CSP, defer ALL remote
+    // pixel writes & NotifyChange recomposites with ZERO CSP main-thread posts (coalesced & flushed in 0ms on pen-up!).
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+        std::lock_guard<std::mutex> lk(directSyncMutex_);
+        for (const auto& dr : rects) {
+            if (dr.w == 0 || dr.h == 0) continue;
+            if (dr.x + dr.w > cw || dr.y + dr.h > ch) continue;
+            if (roomToDirect_.find(dr.layerId) == roomToDirect_.end()) {
+                deferredRemoteWriteLayers_.insert(dr.layerId);
+            } else {
+                queueFailedRemoteWriteLocked(dr.layerId, dr.x, dr.y, dr.w, dr.h, 0);
+            }
+        }
+        return;
+    }
+
+    // Show clear non-intrusive status when streaming initial multi-layer artwork so users know it's loading!
+    if (rects.size() >= 16 && lastSyncText_ != "正在加载底稿图层...") {
+        lastSyncText_ = "正在加载底稿图层...";
+        if (hwnd_ && IsWindow(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
     // Group discrete dirty rects by layerId so each layer batch triggers NotifyChange only ONCE!
     std::unordered_map<uint32_t, std::vector<LayerDirtyRect>> byLayer;
     for (const auto& dr : rects) {
@@ -4226,17 +4366,14 @@ void TeaDrawWindow::applyRemoteDirtyRectsToDirectCsp() {
                     return;
                 }
 
-                // Active-stroke guard: if local user is actively drawing on THIS EXACT layer, defer until pen-up;
-                // teammates' updates on OTHER layers continue rendering in real time!
+                // Plan A active-stroke guard: if local user touched pen/mouse down before this task ran,
+                // defer ALL remote writes until pen-up so CSP's brush thread has zero recomposite contention!
                 if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
-                    NativeCspLayerInfo cur{};
-                    if (native.getCurrentLayer(cur) && cur.ptr == nPtr) {
-                        std::lock_guard<std::mutex> lk(directSyncMutex_);
-                        for (const auto& bi : *batch) {
-                            queueFailedRemoteWriteLocked(rid, bi.x, bi.y, bi.w, bi.h, 0);
-                        }
-                        return;
+                    std::lock_guard<std::mutex> lk(directSyncMutex_);
+                    for (const auto& bi : *batch) {
+                        queueFailedRemoteWriteLocked(rid, bi.x, bi.y, bi.w, bi.h, 0);
                     }
+                    return;
                 }
 
                 std::vector<size_t> succeededIdx;
@@ -4325,6 +4462,8 @@ void TeaDrawWindow::applyRemoteDirtyRectsToDirectCsp() {
 
 void TeaDrawWindow::retryFailedRemoteWritesDirect() {
     if (!directRasterMode_ || !client_.isConnected()) return;
+    // Plan A: Never flush deferred remote writes while user is actively holding pen/mouse down!
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
     const uint16_t cw = client_.canvasWidth();
     const uint16_t ch = client_.canvasHeight();
     if (cw == 0 || ch == 0) return;
@@ -4420,14 +4559,11 @@ void TeaDrawWindow::retryFailedRemoteWritesDirect() {
                 return;
             }
             if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
-                NativeCspLayerInfo cur{};
-                if (native.getCurrentLayer(cur) && cur.ptr == nPtr) {
-                    std::lock_guard<std::mutex> lk(directSyncMutex_);
-                    for (const auto& rbi : *batch) {
-                        queueFailedRemoteWriteLocked(rid, rbi.meta.x, rbi.meta.y, rbi.meta.w, rbi.meta.h, rbi.meta.attempts);
-                    }
-                    return;
+                std::lock_guard<std::mutex> lk(directSyncMutex_);
+                for (const auto& rbi : *batch) {
+                    queueFailedRemoteWriteLocked(rid, rbi.meta.x, rbi.meta.y, rbi.meta.w, rbi.meta.h, rbi.meta.attempts);
                 }
+                return;
             }
 
             std::vector<size_t> succeededIdx;
@@ -4887,95 +5023,160 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
             return;
         }
 
-        if (roomLid == 0 || cur.isGroup) {
+        if (roomLid == 0 && useFast) {
             directPollInFlight_.store(false, std::memory_order_release);
             return;
         }
 
-        int exL = 0, exT = 0, exR = 0, exB = 0;
-        if (!direct.getNativeLayerExtentRect(cur.ptr, cw, ch, exL, exT, exR, exB)) {
-            directPollInFlight_.store(false, std::memory_order_release);
-            return;
+        // Collect ALL raster layers that could have been modified simultaneously:
+        //  1) Primary active raster layer (`cur`)
+        //  2) On full sweep (!useFast): EVERY other multi-selected bound raster layer (`nl.selected == true`,
+        //     e.g. Shift/Ctrl multi-select Liquify / Transform / Move across user's layer + peer's layer!)
+        //  3) On full sweep (!useFast): EVERY bound raster descendant of a selected Layer Folder (`cur.isGroup`
+        //     or `nl.isGroup && nl.selected`, e.g. Liquify / Transform applied to an entire Layer Folder!)
+        struct PollTarget {
+            uint32_t  roomLid = 0;
+            uintptr_t ptr     = 0;
+            uint64_t  seqSnap = 0;
+            int       prevL = 0, prevT = 0, prevR = 0, prevB = 0;
+        };
+        std::vector<PollTarget> targets;
+        std::unordered_set<uint32_t> targetRidSet;
+        if (roomLid != 0 && !cur.isGroup) {
+            targets.push_back(PollTarget{roomLid, cur.ptr, seqSnap, prevL, prevT, prevR, prevB});
+            targetRidSet.insert(roomLid);
         }
 
-        // Union of current extent & previous extent (so erasing pixels back to transparent is always caught!)
-        int uL = cw, uT = ch, uR = 0, uB = 0;
-        if (exR > exL && exB > exT) {
-            uL = std::min(uL, exL); uT = std::min(uT, exT);
-            uR = std::max(uR, exR); uB = std::max(uB, exB);
+        if (!useFast) {
+            std::unordered_set<uintptr_t> selectedFolderPtrs;
+            if (cur.isGroup && cur.ptr != 0) {
+                selectedFolderPtrs.insert(cur.ptr);
+            }
+            for (const auto& nl : allAlive) {
+                if (nl.isGroup && (nl.selected || selectedFolderPtrs.count(nl.parentPtr) > 0)) {
+                    selectedFolderPtrs.insert(nl.ptr);
+                }
+            }
+            std::lock_guard<std::mutex> lk(directSyncMutex_);
+            for (const auto& nl : allAlive) {
+                if (targets.size() >= 24) break;
+                if (nl.isGroup || nl.ptr == 0) continue;
+                const bool inSelectedFolder = (nl.parentPtr != 0 && selectedFolderPtrs.count(nl.parentPtr) > 0);
+                if (!nl.selected && !inSelectedFolder) continue;
+                auto dIt = directPtrToRoom_.find(nl.ptr);
+                if (dIt == directPtrToRoom_.end()) continue;
+                const uint32_t rid = dIt->second;
+                if (targetRidSet.count(rid) > 0) continue;
+                auto bIt = roomToDirect_.find(rid);
+                if (bIt == roomToDirect_.end() || bIt->second.isFolder) continue;
+                targetRidSet.insert(rid);
+                targets.push_back(PollTarget{
+                    rid, nl.ptr, bIt->second.writeSeq,
+                    bIt->second.prevExtL, bIt->second.prevExtT,
+                    bIt->second.prevExtR, bIt->second.prevExtB
+                });
+            }
         }
-        if (prevR > prevL && prevB > prevT) {
-            uL = std::min(uL, prevL); uT = std::min(uT, prevT);
-            uR = std::max(uR, prevR); uB = std::max(uB, prevB);
-        }
-        uL = std::clamp(uL, 0, static_cast<int>(cw));
-        uT = std::clamp(uT, 0, static_cast<int>(ch));
-        uR = std::clamp(uR, 0, static_cast<int>(cw));
-        uB = std::clamp(uB, 0, static_cast<int>(ch));
 
-        // On the instant pen-up fast path, intersect with the padded stroke bbox for ~1-3ms local read;
-        // the guaranteed full-extent sweep 180ms later catches anything outside (bucket fill, symmetry, huge brush).
-        if (useFast) {
-            uL = std::max(uL, std::clamp(fastL, 0, static_cast<int>(cw)));
-            uT = std::max(uT, std::clamp(fastT, 0, static_cast<int>(ch)));
-            uR = std::min(uR, std::clamp(fastR, 0, static_cast<int>(cw)));
-            uB = std::min(uB, std::clamp(fastB, 0, static_cast<int>(ch)));
-        }
-
-        // Align to 64x64 tile boundaries for crisp, fast tile-diffing
-        if (uR <= uL || uB <= uT) {
+        if (targets.empty()) {
             if (!useFast) initialDirectPushDone_ = true;
             directPollInFlight_.store(false, std::memory_order_release);
             return;
         }
-        uL = (uL / kTileSize) * kTileSize;
-        uT = (uT / kTileSize) * kTileSize;
-        uR = std::min<int>(cw, ((uR + kTileSize - 1) / kTileSize) * kTileSize);
-        uB = std::min<int>(ch, ((uB + kTileSize - 1) / kTileSize) * kTileSize);
 
-        auto payload = std::make_unique<DirectReadPayload>();
-        payload->roomLayerId = roomLid;
-        payload->writeSeq    = seqSnap;
-        payload->canvasW     = cw;
-        payload->canvasH     = ch;
-        payload->ux = uL; payload->uy = uT;
-        payload->uw = uR - uL; payload->uh = uB - uT;
-        payload->exL = exL; payload->exT = exT;
-        payload->exR = exR; payload->exB = exB;
-        payload->fromPoll          = true;
-        payload->isFastBbox        = useFast;
-        payload->undoProtectActive = (!useFast && CspProcessBridge::instance().isUndoRedoProtectionActive(2500ULL));
+        const bool undoProtNow = (!useFast && CspProcessBridge::instance().isUndoRedoProtectionActive(2500ULL));
 
-        const bool currentExtentEmpty = (exR <= exL || exB <= exT);
-        const uint64_t readPixels = static_cast<uint64_t>(payload->uw) * payload->uh;
-        if (readPixels <= 1024ULL * 1024ULL) {
-            // Normal stroke / fast pen-up read (<= 1 MP): 1-shot immediate read (~1-3ms)
-            if (!direct.readNativeLayerRectRGBA(cur.ptr, cw, ch, payload->ux, payload->uy,
-                                                payload->uw, payload->uh, payload->rectRGBA,
-                                                currentExtentEmpty)) {
-                directPollInFlight_.store(false, std::memory_order_release);
-                return;
+        // Build read jobs for every target layer whose union extent (current ∪ previous) is non-empty!
+        std::vector<std::shared_ptr<DirectReadSliceJob>> jobs;
+        jobs.reserve(targets.size());
+        for (const auto& tgt : targets) {
+            int exL = 0, exT = 0, exR = 0, exB = 0;
+            if (!direct.getNativeLayerExtentRect(tgt.ptr, cw, ch, exL, exT, exR, exB)) {
+                continue;
             }
-            // Hand off diff + RLE + TCP send to dedicated background worker (0ms UI block, 0ms CSP block!)
-            enqueueDirectReadPayload(std::move(payload));
-            return;
+            int uL = cw, uT = ch, uR = 0, uB = 0;
+            if (exR > exL && exB > exT) {
+                uL = std::min(uL, exL); uT = std::min(uT, exT);
+                uR = std::max(uR, exR); uB = std::max(uB, exB);
+            }
+            if (tgt.prevR > tgt.prevL && tgt.prevB > tgt.prevT) {
+                uL = std::min(uL, tgt.prevL); uT = std::min(uT, tgt.prevT);
+                uR = std::max(uR, tgt.prevR); uB = std::max(uB, tgt.prevB);
+            }
+            uL = std::clamp(uL, 0, static_cast<int>(cw));
+            uT = std::clamp(uT, 0, static_cast<int>(ch));
+            uR = std::clamp(uR, 0, static_cast<int>(cw));
+            uB = std::clamp(uB, 0, static_cast<int>(ch));
+
+            if (useFast) {
+                uL = std::max(uL, std::clamp(fastL, 0, static_cast<int>(cw)));
+                uT = std::max(uT, std::clamp(fastT, 0, static_cast<int>(ch)));
+                uR = std::min(uR, std::clamp(fastR, 0, static_cast<int>(cw)));
+                uB = std::min(uB, std::clamp(fastB, 0, static_cast<int>(ch)));
+            }
+            if (uR <= uL || uB <= uT) continue;
+
+            uL = (uL / kTileSize) * kTileSize;
+            uT = (uT / kTileSize) * kTileSize;
+            uR = std::min<int>(cw, ((uR + kTileSize - 1) / kTileSize) * kTileSize);
+            uB = std::min<int>(ch, ((uB + kTileSize - 1) / kTileSize) * kTileSize);
+
+            auto payload = std::make_unique<DirectReadPayload>();
+            payload->roomLayerId       = tgt.roomLid;
+            payload->writeSeq          = tgt.seqSnap;
+            payload->canvasW           = cw;
+            payload->canvasH           = ch;
+            payload->ux = uL; payload->uy = uT;
+            payload->uw = uR - uL; payload->uh = uB - uT;
+            payload->exL = exL; payload->exT = exT;
+            payload->exR = exR; payload->exB = exB;
+            payload->fromPoll          = false; // Only the very last job in the sweep releases directPollInFlight_!
+            payload->isFastBbox        = useFast;
+            payload->undoProtectActive = undoProtNow;
+
+            auto job = std::make_shared<DirectReadSliceJob>();
+            job->sessionGen         = sessionGen;
+            job->layerPtr           = tgt.ptr;
+            job->expectedDocRoot    = curDocRoot;
+            job->currentExtentEmpty = (exR <= exL || exB <= exT);
+            job->nextRowOff         = 0;
+            int rawStripH = static_cast<int>((1024ULL * 1024ULL) / std::max<int>(1, payload->uw));
+            rawStripH = std::clamp((rawStripH / kTileSize) * kTileSize, kTileSize, 512);
+            job->stripHeight = rawStripH;
+            job->payload     = std::move(payload);
+            jobs.push_back(std::move(job));
         }
 
-        // Huge read (> 1 MP, e.g. 4000x4000 full-canvas bucket fill / transform / sweep):
-        // slice into ~1 MP (~3-4ms) horizontal strips yielding to CSP's message loop between strips,
-        // and aborting cleanly if the artist touches the stylus so live brush input always wins!
-        auto job = std::make_shared<DirectReadSliceJob>();
-        job->sessionGen         = sessionGen;
-        job->layerPtr           = cur.ptr;
-        job->expectedDocRoot    = curDocRoot;
-        job->currentExtentEmpty = currentExtentEmpty;
-        job->nextRowOff         = 0;
-        int rawStripH = static_cast<int>((1024ULL * 1024ULL) / std::max<int>(1, payload->uw));
-        rawStripH = std::clamp((rawStripH / kTileSize) * kTileSize, kTileSize, 512);
-        job->stripHeight = rawStripH;
-        payload->rectRGBA.assign(static_cast<size_t>(payload->uw) * payload->uh * 4, 0);
-        job->payload = std::move(payload);
-        pumpDirectReadSlice(std::move(job));
+        if (jobs.empty()) {
+            if (!useFast) initialDirectPushDone_ = true;
+            directPollInFlight_.store(false, std::memory_order_release);
+            return;
+        }
+        jobs.back()->payload->fromPoll = true;
+
+        // Fast 1-shot immediate path for single normal stroke (<= 1 MP, 0 extra allocations)
+        if (jobs.size() == 1) {
+            auto& p = *jobs[0]->payload;
+            const uint64_t readPixels = static_cast<uint64_t>(p.uw) * p.uh;
+            if (readPixels <= 1024ULL * 1024ULL) {
+                if (!direct.readNativeLayerRectRGBA(jobs[0]->layerPtr, cw, ch, p.ux, p.uy, p.uw, p.uh,
+                                                    p.rectRGBA, jobs[0]->currentExtentEmpty)) {
+                    directPollInFlight_.store(false, std::memory_order_release);
+                    return;
+                }
+                enqueueDirectReadPayload(std::move(jobs[0]->payload));
+                return;
+            }
+        }
+
+        // Chain multi-layer / huge-rect slice jobs so every affected layer syncs seamlessly without stalling CSP!
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            jobs[i]->payload->rectRGBA.assign(static_cast<size_t>(jobs[i]->payload->uw) * jobs[i]->payload->uh * 4, 0);
+            if (i + 1 < jobs.size()) {
+                jobs[i]->nextJob = jobs[i + 1];
+            }
+        }
+        pumpDirectReadSlice(std::move(jobs.front()), false);
     });
     if (!posted) {
         if (!useFast && hadPendingSweep) needFullSweepAfterStroke_ = true;
@@ -4983,7 +5184,7 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
     }
 }
 
-void TeaDrawWindow::pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job) {
+void TeaDrawWindow::pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job, bool deferFirstSlice) {
     if (!job || !job->payload) {
         directPollInFlight_.store(false, std::memory_order_release);
         return;
@@ -5009,12 +5210,19 @@ void TeaDrawWindow::pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job)
             directPollInFlight_.store(false, std::memory_order_release);
             return;
         }
+        auto advanceOrFinish = [&]() {
+            if (job->nextJob) {
+                pumpDirectReadSlice(std::move(job->nextJob), true);
+            } else {
+                directPollInFlight_.store(false, std::memory_order_release);
+            }
+        };
         {
             std::lock_guard<std::mutex> lk(directSyncMutex_);
             auto it = roomToDirect_.find(job->payload->roomLayerId);
             if (it == roomToDirect_.end() || it->second.nativePtr != job->layerPtr ||
                 it->second.writeSeq != job->payload->writeSeq) {
-                directPollInFlight_.store(false, std::memory_order_release);
+                advanceOrFinish();
                 return;
             }
         }
@@ -5022,7 +5230,9 @@ void TeaDrawWindow::pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job)
         auto& p = *job->payload;
         const int remH = p.uh - job->nextRowOff;
         if (remH <= 0) {
+            auto next = std::move(job->nextJob);
             enqueueDirectReadPayload(std::move(job->payload));
+            if (next) pumpDirectReadSlice(std::move(next), true);
             return;
         }
         const int sliceH = std::min(job->stripHeight, remH);
@@ -5030,7 +5240,7 @@ void TeaDrawWindow::pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job)
         if (!direct.readNativeLayerRectRGBA(job->layerPtr, p.canvasW, p.canvasH,
                                             p.ux, p.uy + job->nextRowOff, p.uw, sliceH,
                                             stripBuf, job->currentExtentEmpty)) {
-            directPollInFlight_.store(false, std::memory_order_release);
+            advanceOrFinish();
             return;
         }
         std::memcpy(p.rectRGBA.data() + static_cast<size_t>(job->nextRowOff) * p.uw * 4,
@@ -5039,14 +5249,16 @@ void TeaDrawWindow::pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job)
         job->nextRowOff += sliceH;
 
         if (job->nextRowOff >= p.uh) {
+            auto next = std::move(job->nextJob);
             enqueueDirectReadPayload(std::move(job->payload));
+            if (next) pumpDirectReadSlice(std::move(next), true);
             return;
         }
         // Yield back to CSP's message loop and continue on the next turn!
-        pumpDirectReadSlice(job);
+        pumpDirectReadSlice(job, false);
     };
 
-    if (job->nextRowOff == 0) {
+    if (job->nextRowOff == 0 && !deferFirstSlice) {
         // First strip runs immediately on the current CSP main-thread turn
         runSlice();
     } else if (!CspProcessBridge::instance().runOnCspMainThread(std::move(runSlice))) {
@@ -5616,9 +5828,148 @@ void TeaDrawWindow::onClearClipFile() {
     updateControlVisibility();
 }
 
+bool TeaDrawWindow::tryMatchOpenLocalClip(uint16_t cw, uint16_t ch,
+                                          const std::vector<LayerMeta>& roomLayers,
+                                          const std::string& expectedClipFileName) {
+    if (cw == 0 || ch == 0) return false;
+    uint32_t curW = 0, curH = 0;
+    auto& native = CspNativeBridge::instance();
+    uintptr_t curRoot = native.getCurrentDocumentRootPtr();
+    if (curRoot == 0 || !native.getCurrentCanvasSize(curW, curH) || curW != cw || curH != ch) {
+        return false;
+    }
+
+    auto normalizeTitle = [](std::string s) -> std::string {
+        auto trimSpace = [](std::string& v) {
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '*')) v.pop_back();
+        };
+        trimSpace(s);
+        // Strip path prefix if any
+        size_t sl = s.find_last_of("/\\");
+        if (sl != std::string::npos) s = s.substr(sl + 1);
+        // Lowercase ASCII for extension/title compare
+        std::string low = s;
+        for (char& c : low) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        auto stripSuffix = [&](const char* suf) {
+            const size_t slen = std::strlen(suf);
+            if (low.size() > slen && low.compare(low.size() - slen, slen, suf) == 0) {
+                s.resize(s.size() - slen);
+                low.resize(low.size() - slen);
+            }
+        };
+        stripSuffix(".clip");
+        stripSuffix(".lip");
+        stripSuffix(".psd");
+        stripSuffix(".png");
+        trimSpace(low);
+        return low;
+    };
+
+    auto isGenericDocTitle = [](const std::string& lowTitle) -> bool {
+        if (lowTitle.empty()) return true;
+        if (lowTitle.rfind("collab_", 0) == 0) return true;
+        if (lowTitle.rfind("画布", 0) == 0 || lowTitle.rfind("插画", 0) == 0 ||
+            lowTitle.rfind("未命名", 0) == 0 || lowTitle.rfind("canvas", 0) == 0 ||
+            lowTitle.rfind("illustration", 0) == 0 || lowTitle.rfind("untitled", 0) == 0) {
+            return true;
+        }
+        return false;
+    };
+
+    auto localAll = native.listAllLayersRecursive();
+    int localRasterCount = 0;
+    for (const auto& nl : localAll) {
+        if (!nl.isGroup && !isPaperLayerName(nl.nameUtf8)) {
+            ++localRasterCount;
+        }
+    }
+
+    bool hasBasePreview = false;
+    int matchedPaths    = 0;
+    int matchedCustom   = 0;
+    for (const auto& rl : roomLayers) {
+        if (rl.treePath == "__BASE_PREVIEW__") {
+            hasBasePreview = true;
+            continue;
+        }
+        if (rl.treePath.empty()) continue;
+        for (const auto& nl : localAll) {
+            if (!nl.isGroup && nl.treePath == rl.treePath) {
+                ++matchedPaths;
+                if (!isDefaultCspLayerName(nl.nameUtf8) || rl.treePath.find('/') != std::string::npos) {
+                    ++matchedCustom;
+                }
+                break;
+            }
+        }
+    }
+
+    bool titleMatched = false;
+    NativeCspDocumentInfo liveDoc{};
+    if (native.queryActiveDocumentInfo(liveDoc) && liveDoc.docRootPtr == curRoot) {
+        const std::string localTitle = normalizeTitle(liveDoc.titleUtf8);
+        if (!isGenericDocTitle(localTitle)) {
+            if (!expectedClipFileName.empty()) {
+                const std::string expTitle = normalizeTitle(expectedClipFileName);
+                if (!isGenericDocTitle(expTitle) && localTitle == expTitle) {
+                    titleMatched = true;
+                }
+            }
+            if (!titleMatched) {
+                std::string rn = client_.roomName();
+                size_t sep = rn.find(" · ");
+                if (sep != std::string::npos) {
+                    const std::string roomTitle = normalizeTitle(rn.substr(0, sep));
+                    if (!isGenericDocTitle(roomTitle) && localTitle == roomTitle) {
+                        titleMatched = true;
+                    }
+                }
+            }
+        }
+    }
+
+    const bool strongMatch =
+        (matchedCustom >= 1) ||
+        (matchedPaths >= 2) ||
+        (hasBasePreview && matchedPaths >= 1 && localRasterCount >= 4) ||
+        (titleMatched && (matchedPaths >= 1 || localRasterCount >= 2));
+
+    if (!strongMatch) return false;
+
+    matchedLocalClipProject_ = true;
+    autoOpenedBlankCanvas_   = true;
+    waitingForProjectOpen_   = false;
+    waitingForBlankCanvas_   = false;
+    {
+        std::lock_guard<std::mutex> lk(directSyncMutex_);
+        boundDocRootPtr_ = curRoot;
+    }
+    writeUiLog("autoMatchLocalClip: matchedPaths=" + std::to_string(matchedPaths) +
+               " custom=" + std::to_string(matchedCustom) +
+               " localRasters=" + std::to_string(localRasterCount) +
+               " titleMatch=" + std::to_string(titleMatched ? 1 : 0) +
+               " -> 1:1 local bind!");
+    lastSyncText_ = "已匹配本地工程";
+    toastText_    = "已匹配本地工程";
+    if (hwnd_ && IsWindow(hwnd_)) InvalidateRect(hwnd_, nullptr, FALSE);
+    return true;
+}
+
 void TeaDrawWindow::handleProjectFileReceived(ReceivedProjectPayload* payload) {
     std::unique_ptr<ReceivedProjectPayload> guard(payload);
     if (!payload || payload->fileName.empty() || payload->bytes.empty()) return;
+
+    // If the friend ALREADY opened the identical .clip locally (e.g. received via QQ earlier),
+    // bind 1:1 directly to the open tab instead of saving a duplicate copy and opening a second tab!
+    if (matchedLocalClipProject_ ||
+        tryMatchOpenLocalClip(client_.canvasWidth(), client_.canvasHeight(),
+                              client_.getLayerList(), payload->fileName)) {
+        writeUiLog("handleProjectFileReceived: already matched open local .clip (" + payload->fileName + "), skipping duplicate reopen!");
+        return;
+    }
 
     wchar_t docsPath[MAX_PATH] = {};
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docsPath))) {
@@ -5827,13 +6178,10 @@ void TeaDrawWindow::handleAsyncConnectResult(AsyncConnectResult* rawRes) {
         if (tok != 0) {
             saveHostToken(activeRemoteRoomKey_, tok);
         }
-        // Pre-fill Join fields & persist so if Host temporarily leaves (暂退), returning is 1 click!
+        // Pre-fill Join address box with complete copy-pasteable address so returning after 暂退 is 1 click!
         {
-            std::string joinHostDisplay = assignedRid.empty() ? res->host : (res->host + "/" + assignedRid);
-            SetWindowTextW(editHost_, utf8ToWide(joinHostDisplay).c_str());
-            SetWindowTextW(editPort_, std::to_wstring(res->port).c_str());
-            saveJoinHostW(utf8ToWide(joinHostDisplay));
-            savePort(res->port);
+            SetWindowTextW(editHost_, utf8ToWide(roomAddressText_).c_str());
+            saveJoinHostW(utf8ToWide(roomAddressText_));
         }
 
         lastJoinHost_      = res->host;
@@ -5900,7 +6248,8 @@ void TeaDrawWindow::handleAsyncConnectResult(AsyncConnectResult* rawRes) {
         autoOpenedBlankCanvas_   = false;
         waitingForBlankCanvas_   = false;
         matchedLocalClipProject_ = false;
-        projectFileIncoming_.store(false, std::memory_order_release);
+        // NOTE: Do NOT reset projectFileIncoming_ here! connectToRoom() on connectThread_ may have
+        // already received ProjectFileBegin/Chunk and set projectFileIncoming_=true before this UI message ran.
         joinConnectedTick_     = GetTickCount64();
         preAutoOpenDocRootPtr_ = CspNativeBridge::instance().getCurrentDocumentRootPtr();
         lastSyncText_ = "正在准备画布...";
@@ -6153,18 +6502,25 @@ void TeaDrawWindow::onJoinRoom() {
     std::string roomId;
     parseRoomAddress(rawHost, host, parsedPort, roomId);
     if (host.empty()) host = "127.0.0.1";
-    int portVal = parsedPort > 0 ? static_cast<int>(parsedPort) : _wtoi(getControlTextW(editPort_).c_str());
+    int portVal = parsedPort > 0
+        ? static_cast<int>(parsedPort)
+        : (compactMode_ ? static_cast<int>(kDefaultPort) : _wtoi(getControlTextW(editPort_).c_str()));
     if (portVal <= 0 || portVal > 65535) portVal = kDefaultPort;
-    std::string displayHost = roomId.empty() ? host : (host + "/" + roomId);
-    if (parsedPort > 0) {
-        SetWindowTextW(editHost_, utf8ToWide(displayHost).c_str());
-        SetWindowTextW(editPort_, std::to_wstring(portVal).c_str());
+    const std::string fullAddr = host + ":" + std::to_string(portVal) + (roomId.empty() ? "" : ("/" + roomId));
+    if (compactMode_) {
+        SetWindowTextW(editHost_, utf8ToWide(fullAddr).c_str());
+        saveJoinHostW(utf8ToWide(fullAddr));
+    } else {
+        std::string displayHost = roomId.empty() ? host : (host + "/" + roomId);
+        if (parsedPort > 0) {
+            SetWindowTextW(editHost_, utf8ToWide(displayHost).c_str());
+            SetWindowTextW(editPort_, std::to_wstring(portVal).c_str());
+        }
+        saveJoinHostW(utf8ToWide(displayHost));
+        savePort(static_cast<uint16_t>(portVal));
     }
-    saveJoinHostW(utf8ToWide(displayHost));
-    savePort(static_cast<uint16_t>(portVal));
     std::string password = wideToUtf8(getControlTextW(editPassword_));
 
-    const std::string fullAddr = host + ":" + std::to_string(portVal) + (roomId.empty() ? "" : ("/" + roomId));
     roomAddressText_ = fullAddr;
     if (!roomId.empty()) {
         roomNetBadgeText_ = "服务器";
@@ -6194,6 +6550,11 @@ void TeaDrawWindow::onJoinRoom() {
     }
 
     const uint64_t savedHostTok = roomId.empty() ? 0 : loadSavedHostToken(fullAddr);
+
+    // Reset project-file incoming state BEFORE connectToRoom() starts so early ProjectFileBegin packets
+    // arriving on the receive thread during handshake are never overwritten after connect completes!
+    matchedLocalClipProject_ = false;
+    projectFileIncoming_.store(false, std::memory_order_release);
 
     // Non-blocking cancellable join so unreachable/slow networks never freeze the panel!
     if (connectThread_.joinable()) connectThread_.join();
@@ -6631,10 +6992,18 @@ void TeaDrawWindow::onLeaveClicked() {
         int choice = promptRemoteHostLeaveChoice();
         if (choice == 0) return; // Cancelled
         if (choice == 2) {
+            // Freeze ALL direct CSP writes/deletes/reorders IMMEDIATELY before sending CloseRoom
+            // so zero in-flight packets or queued main-thread lambdas can mutate the Host's canvas!
+            const bool prevDirectMode = directRasterMode_;
+            directSessionGen_.fetch_add(1, std::memory_order_acq_rel);
+            directRasterMode_ = false;
             closingRoomExplicitly_ = true;
+            closedRoomExplicitlyTick_ = GetTickCount64();
             const bool confirmed = client_.sendCloseRoomAndWait(1500);
             closingRoomExplicitly_ = false;
             if (!confirmed) {
+                closedRoomExplicitlyTick_ = 0;
+                directRasterMode_ = prevDirectMode;
                 toastText_ = "未收到服务器确认，请重试关闭";
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return;
@@ -6714,6 +7083,7 @@ void TeaDrawWindow::onDisconnect() {
     directPollInFlight_.store(false, std::memory_order_relaxed);
     initialDirectPushDone_    = false;
     wasPenDownOnCanvas_       = false;
+    wasLButtonDownForDefer_   = false;
     strokeFastBboxValid_      = false;
     needFullSweepAfterStroke_ = false;
     fullSweepDueTick_         = 0;
@@ -6783,6 +7153,11 @@ void TeaDrawWindow::onToggleSelectedLayerVisibility() {
     if (!client_.isConnected() || activeLayerId_ == 0) return;
     for (const auto& m : cachedLayers_) {
         if (m.layerId == activeLayerId_) {
+            if (m.treePath == "__BASE_PREVIEW__") {
+                toastText_ = "底稿参考层已锁定";
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                break;
+            }
             LayerMeta updated = m;
             updated.visible = !m.visible;
             client_.sendUpdateLayer(updated);
@@ -7216,7 +7591,10 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             std::string errText = *s;
             delete s;
             if (errText.find("房主已关闭房间") != std::string::npos) {
-                if (!closingRoomExplicitly_) {
+                const bool recentlyClosedBySelf =
+                    closingRoomExplicitly_ ||
+                    (closedRoomExplicitlyTick_ != 0 && (GetTickCount64() - closedRoomExplicitlyTick_) < 3000ULL);
+                if (!recentlyClosedBySelf) {
                     onDisconnect();
                     disconnectedAlert_ = true;
                     toastText_         = "房主已关闭房间";
