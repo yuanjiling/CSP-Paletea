@@ -1539,6 +1539,7 @@ void TeaDrawWindow::onDisconnect() {
         ShowWindow(cursorOverlayHwnd_, SW_HIDE);
     }
     collapsedMini_ = false;
+    collabCanvasState_ = CollabCanvasState::Normal;
     roomNetBadgeText_.clear();
     hostShareableIPs_.clear();
     hostShareableIPIdx_ = 0;

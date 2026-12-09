@@ -941,12 +941,30 @@ void TeaDrawWindow::paintBackgroundAndCards(HDC hdc, int w, int h) {
                     px += sz.cx + S(18);
                 }
 
-                // Quiet single-line status / hide hint (or bright amber reconnect alert!)
+                // Quiet single-line status / hide hint (or bright amber reconnect / canvas-closed alert!)
                 SelectObject(memDC, fontSmall_);
-                SetTextColor(memDC, reconnecting_
-                    ? RGB(251, 146, 60)
-                    : (toastText_.empty() ? theme_.textMuted : theme_.greenText));
-                std::wstring sub = utf8ToWide(toastText_.empty() ? "Ctrl+Shift+D 切换面板" : toastText_);
+                std::string subUtf8;
+                COLORREF subCol = theme_.textMuted;
+                if (reconnecting_) {
+                    subUtf8 = toastText_.empty() ? "连接断开，正在重连..." : toastText_;
+                    subCol  = RGB(251, 146, 60);
+                } else if (collabCanvasState_ == CollabCanvasState::Closed) {
+                    subUtf8 = server_.isRunning()
+                        ? "画布已关闭，请离开后重新建房"
+                        : "画布已关闭，请离开后重新进房";
+                    subCol  = RGB(251, 146, 60);
+                } else if (collabCanvasState_ == CollabCanvasState::SwitchedAway) {
+                    subUtf8 = "非联机画布，同步已暂停";
+                    subCol  = RGB(251, 146, 60);
+                } else if (!toastText_.empty()) {
+                    subUtf8 = toastText_;
+                    subCol  = theme_.greenText;
+                } else {
+                    subUtf8 = "Ctrl+Shift+D 切换面板";
+                    subCol  = theme_.textMuted;
+                }
+                SetTextColor(memDC, subCol);
+                std::wstring sub = utf8ToWide(subUtf8);
                 RECT subRc{inX, S(104), inX + inW, S(122)};
                 DrawTextW(memDC, sub.c_str(), -1, &subRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
@@ -1261,6 +1279,26 @@ void TeaDrawWindow::refreshState() {
         if (directRasterMode_ && client_.isConnected()) {
             syncDirectNativeLayers();
             retryFailedRemoteWritesDirect();
+            // Track whether the bound collaboration canvas is currently active, switched away, or closed
+            uintptr_t boundSnap = 0;
+            {
+                std::lock_guard<std::mutex> lk(directSyncMutex_);
+                boundSnap = boundDocRootPtr_;
+            }
+            if (boundSnap == 0 || waitingForProjectOpen_ || docBindingBlocked_) {
+                collabCanvasState_ = CollabCanvasState::Normal;
+            } else {
+                const uintptr_t curDoc = CspNativeBridge::instance().getCurrentDocumentRootPtr();
+                if (curDoc == boundSnap) {
+                    collabCanvasState_ = CollabCanvasState::Normal;
+                } else if (curDoc == 0) {
+                    collabCanvasState_ = CollabCanvasState::Closed;
+                } else {
+                    collabCanvasState_ = CollabCanvasState::SwitchedAway;
+                }
+            }
+        } else {
+            collabCanvasState_ = CollabCanvasState::Normal;
         }
     }
     // Live-refresh the Host's target CSP canvas/window selector while not in a room

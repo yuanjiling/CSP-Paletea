@@ -133,7 +133,7 @@ bool TeaDrawWindow::isCspForegroundForOverlay() const {
     // Do not show or broadcast cursors while the user is viewing an unrelated CSP document tab
     if (boundDocRootPtr_ != 0) {
         const uintptr_t curDoc = CspNativeBridge::instance().getCurrentDocumentRootPtr();
-        if (curDoc != 0 && curDoc != boundDocRootPtr_) return false;
+        if (curDoc != boundDocRootPtr_) return false;
     }
     return true;
 }

@@ -417,6 +417,8 @@ private:
     RECT                         addrChipRect_{};
     std::string lastSyncText_     = "等待连接";
     std::string toastText_;
+    enum class CollabCanvasState : uint8_t { Normal = 0, SwitchedAway = 1, Closed = 2 };
+    CollabCanvasState collabCanvasState_ = CollabCanvasState::Normal;
 
     std::string lastJoinHost_;
     uint16_t    lastJoinPort_      = kDefaultPort;
