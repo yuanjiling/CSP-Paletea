@@ -9,7 +9,7 @@ Clip Studio Paint 茶绘插件，支持局域网 / 异地组网和自建服务�
 本插件需要前置插件 **[CSP 流畅调色（ClipStudioPaint-Smooth-Color-Adjustment）](https://github.com/MMmmmoko/ClipStudioPaint-Smooth-Color-Adjustment)** 来解锁插件运行环境，请先前往其 Releases 页面下载并按说明安装。
 
 ### 安装插件
-
+0.下载插件 **[Releases页](https://github.com/yuanjiling/CSP-Paletea/releases)**
 1. 将 `CSPPaleteaPlugin.dll` 放到 CSP 安装目录的 `PlugIn\PAINT\` 下（也可以直接把整个 `PlugIn` 文件夹复制到 `CLIP STUDIO PAINT` 目录）。
 2. 打开 CSP，通过顶部菜单「滤镜 → CSP茶绘」或快捷键 `Ctrl+Shift+D` 打开茶绘面板。
 
