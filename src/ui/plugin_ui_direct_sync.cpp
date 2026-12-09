@@ -1920,6 +1920,11 @@ void TeaDrawWindow::applyRemoteDirtyRectsToDirectCsp() {
                     return;
                 }
 
+                // Single O(1)/zero-alloc liveness verification for the entire atomic main-thread batch!
+                if (!native.isNativeLayerAlive(nPtr, nCtrl)) {
+                    return;
+                }
+
                 std::vector<size_t> succeededIdx;
                 succeededIdx.reserve(batch->size());
                 bool anyFailed = false;
@@ -1943,7 +1948,7 @@ void TeaDrawWindow::applyRemoteDirtyRectsToDirectCsp() {
                     }
                     if (alreadyMatches) continue;
 
-                    if (direct.writeNativeLayerRectRGBA(nPtr, nCtrl, cw, ch, bi.x, bi.y, bi.w, bi.h, bi.rgba.data(), false)) {
+                    if (direct.writeNativeLayerRectRGBA(nPtr, nCtrl, cw, ch, bi.x, bi.y, bi.w, bi.h, bi.rgba.data(), false, true)) {
                         succeededIdx.push_back(i);
                     } else {
                         anyFailed = true;
@@ -1957,7 +1962,7 @@ void TeaDrawWindow::applyRemoteDirtyRectsToDirectCsp() {
 
                 // Single NotifyChange for the entire batch on this layer!
                 if (!succeededIdx.empty() && nCtrl != 0) {
-                    direct.notifyLayerChangedOnMainThread(nPtr, nCtrl);
+                    direct.notifyLayerChangedOnMainThread(nPtr, nCtrl, true);
 
                     // Commit lastSyncedTiles baseline ONLY AFTER CSP write succeeded!
                     std::lock_guard<std::mutex> lk(directSyncMutex_);
@@ -2096,13 +2101,17 @@ void TeaDrawWindow::retryFailedRemoteWritesDirect() {
                 return;
             }
 
+            if (!native.isNativeLayerAlive(nPtr, nCtrl)) {
+                return;
+            }
+
             std::vector<size_t> succeededIdx;
             succeededIdx.reserve(batch->size());
             bool clearedFailureToast = false;
             for (size_t i = 0; i < batch->size(); ++i) {
                 const auto& rbi = (*batch)[i];
                 bool ok = direct.writeNativeLayerRectRGBA(
-                    nPtr, nCtrl, cw, ch, rbi.meta.x, rbi.meta.y, rbi.meta.w, rbi.meta.h, rbi.rgba.data(), false);
+                    nPtr, nCtrl, cw, ch, rbi.meta.x, rbi.meta.y, rbi.meta.w, rbi.meta.h, rbi.rgba.data(), false, true);
                 if (ok) {
                     succeededIdx.push_back(i);
                     if (rbi.meta.attempts > 0) clearedFailureToast = true;
@@ -2113,7 +2122,7 @@ void TeaDrawWindow::retryFailedRemoteWritesDirect() {
             }
 
             if (!succeededIdx.empty() && nCtrl != 0) {
-                direct.notifyLayerChangedOnMainThread(nPtr, nCtrl);
+                direct.notifyLayerChangedOnMainThread(nPtr, nCtrl, true);
 
                 std::lock_guard<std::mutex> lk(directSyncMutex_);
                 if (sessionGen == directSessionGen_.load(std::memory_order_acquire)) {
@@ -2159,8 +2168,10 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
             CspProcessBridge::instance().recordRedoKeyPressed(false);
         }
     }
-    // Never contend with CSP's active brush stroke lock while stylus/mouse button is held down!
+    // Never contend with CSP's active brush stroke lock while stylus/mouse button is held down,
+    // or during the brief 95ms Undo/Redo debounce window right after Ctrl+Z / Ctrl+Y!
     if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
+    if (!useFastStrokeBbox && CspProcessBridge::instance().msSinceLastUndoKey() < 95ULL) return;
     if (directPollInFlight_.exchange(true, std::memory_order_acq_rel)) return;
 
     const uint64_t nowTick = GetTickCount64();
@@ -2763,10 +2774,11 @@ void TeaDrawWindow::pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job,
             directPollInFlight_.store(false, std::memory_order_release);
             return;
         }
-        // Immediately yield if the user started drawing a new stroke mid-sweep!
-        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+        // Immediately yield if the user started drawing a new stroke OR pressed Ctrl+Z / Ctrl+Y mid-sweep!
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+            CspProcessBridge::instance().msSinceLastUndoKey() < 95ULL) {
             needFullSweepAfterStroke_ = true;
-            fullSweepDueTick_ = GetTickCount64() + 180ULL;
+            fullSweepDueTick_ = GetTickCount64() + 140ULL;
             directPollInFlight_.store(false, std::memory_order_release);
             return;
         }
@@ -2929,10 +2941,13 @@ void TeaDrawWindow::handleDirectReadResult(DirectReadPayload* payload) {
                 }
                 return;
             }
+            if (!native.isNativeLayerAlive(restorePtr, restoreCtrl)) {
+                return;
+            }
             bool anyOk = false;
             for (const auto& rr : *sharedRestore) {
                 if (direct.writeNativeLayerRectRGBA(restorePtr, restoreCtrl, cw, ch,
-                                                    rr.x, rr.y, rr.w, rr.h, rr.rgba.data(), false)) {
+                                                    rr.x, rr.y, rr.w, rr.h, rr.rgba.data(), false, true)) {
                     anyOk = true;
                 } else {
                     std::lock_guard<std::mutex> lk(directSyncMutex_);
@@ -2940,7 +2955,7 @@ void TeaDrawWindow::handleDirectReadResult(DirectReadPayload* payload) {
                 }
             }
             if (anyOk && restoreCtrl != 0) {
-                direct.notifyLayerChangedOnMainThread(restorePtr, restoreCtrl);
+                direct.notifyLayerChangedOnMainThread(restorePtr, restoreCtrl, true);
             }
         });
     }

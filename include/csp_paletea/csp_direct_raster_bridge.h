@@ -127,10 +127,12 @@ public:
     bool writeNativeLayerRectRGBA(uintptr_t layerObj, uintptr_t layerCtrl,
                                   uint16_t canvasW, uint16_t canvasH,
                                   int x, int y, int w, int h, const uint8_t* rgba,
-                                  bool notify = true);
+                                  bool notify = true,
+                                  bool assumeAliveOnMainThread = false);
 
     // Notify CSP that a specific native raster layer was modified
-    bool notifyLayerChangedOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl);
+    bool notifyLayerChangedOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl,
+                                        bool assumeAliveOnMainThread = false);
 
     // Toggle a native CSP layer's visibility flag (+0x170 bit 0) and trigger NotifyChange
     bool setNativeLayerVisibleOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl, bool visible);
@@ -181,7 +183,8 @@ private:
     };
 
     bool resolveLayerOffscreen(uintptr_t layerObj, uint16_t canvasW, uint16_t canvasH,
-                               uintptr_t& outOffPtr, uintptr_t& outOffCtrl);
+                               uintptr_t& outOffPtr, uintptr_t& outOffCtrl,
+                               bool assumeAliveOnMainThread = false);
     bool resolveLayerMaskOffscreen(uintptr_t layerObj, uint16_t canvasW, uint16_t canvasH,
                                    uintptr_t mainOffPtr, uintptr_t& outMaskPtr, uintptr_t& outMaskCtrl);
     void buildWrapper(TriglavOffscreenWrapper& wrap, uintptr_t offPtr, uintptr_t offCtrl, bool writable) const;

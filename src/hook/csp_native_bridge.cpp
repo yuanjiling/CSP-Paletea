@@ -489,13 +489,67 @@ std::vector<NativeCspLayerInfo> CspNativeBridge::listAllLayersRecursive() const 
 bool CspNativeBridge::isNativeLayerAlive(uintptr_t layerPtr, uintptr_t layerCtrl) const {
     if (layerPtr <= 0x10000000ULL) return false;
     if (!initialized_) return true; // Non-CSP test environment
-    auto all = listAllLayersRecursive();
-    for (const auto& l : all) {
-        if (l.ptr == layerPtr && (layerCtrl == 0 || l.ptrRef == layerCtrl)) {
-            return true;
+
+    const size_t minSize = layoutOffsets_.minLayerStructSize();
+
+    // O(1) fast path: check the active layer pointer pair directly (zero tree walk, zero allocations)
+    if (addrLayerBase_ && isPtrValid(addrLayerBase_)) {
+        uintptr_t p = *reinterpret_cast<const uintptr_t*>(addrLayerBase_);
+        if (isPtrValid(p + 0x290)) {
+            p = *reinterpret_cast<const uintptr_t*>(p + 0x290);
+            if (isPtrValid(p + 0x20)) {
+                p = *reinterpret_cast<const uintptr_t*>(p + 0x20);
+                if (isPtrValid(p + 0x38)) {
+                    p = *reinterpret_cast<const uintptr_t*>(p + 0x38);
+                    if (isPtrValid(p + 0x240)) {
+                        p = *reinterpret_cast<const uintptr_t*>(p + 0x240);
+                        if (isPtrValid(p + 0x378, 2 * sizeof(uintptr_t))) {
+                            const uintptr_t curObj = *reinterpret_cast<const uintptr_t*>(p + 0x378);
+                            const uintptr_t curRef = *reinterpret_cast<const uintptr_t*>(p + 0x380);
+                            if (curObj == layerPtr && (layerCtrl == 0 || curRef == layerCtrl)) {
+                                return isPtrValid(layerPtr, minSize);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    return false;
+
+    // Zero-allocation pure pointer DFS over the active document's live layer tree
+    const uintptr_t rootPtr = getCurrentDocumentRootPtr();
+    if (!rootPtr) return false;
+
+    size_t visitedCount = 0;
+    auto walkChildren = [&](auto& selfRef, uintptr_t containerPtr, int depth) -> bool {
+        if (depth > 16 || visitedCount >= 1024 || !isPtrValid(containerPtr, minSize)) return false;
+        const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(containerPtr + layoutOffsets_.childrenBeginOffset);
+        const uintptr_t end   = *reinterpret_cast<const uintptr_t*>(containerPtr + layoutOffsets_.childrenEndOffset);
+        if (end <= begin || !isPtrValid(begin)) return false;
+
+        size_t count = static_cast<size_t>((end - begin) >> 4);
+        if (count > 512) count = 512;
+        for (size_t i = 0; i < count && visitedCount < 1024; ++i) {
+            const uintptr_t slot = begin + i * (2 * sizeof(uintptr_t));
+            if (!isPtrValid(slot, 2 * sizeof(uintptr_t))) break;
+            const uintptr_t lPtr = *reinterpret_cast<const uintptr_t*>(slot);
+            const uintptr_t rPtr = *reinterpret_cast<const uintptr_t*>(slot + sizeof(uintptr_t));
+            if (lPtr <= 0x10000000ULL) continue;
+            ++visitedCount;
+            if (lPtr == layerPtr && (layerCtrl == 0 || rPtr == layerCtrl)) {
+                return isPtrValid(lPtr, minSize);
+            }
+            if (isPtrValid(lPtr, minSize)) {
+                const uint8_t grpFlags = *reinterpret_cast<const uint8_t*>(lPtr + layoutOffsets_.folderFlagsOffset);
+                if ((grpFlags & 0x01) != 0 && selfRef(selfRef, lPtr, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    return walkChildren(walkChildren, rootPtr, 0);
 }
 
 namespace {

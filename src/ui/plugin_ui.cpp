@@ -1453,8 +1453,12 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == kTimerCommitSyncId) {
             KillTimer(hwnd_, kTimerCommitSyncId);
             if (compactMode_ && directRasterMode_ && client_.isConnected()) {
+                const uint64_t sinceUndo = CspProcessBridge::instance().msSinceLastUndoKey();
                 if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
-                    if (directPollInFlight_.load(std::memory_order_acquire)) {
+                    if (sinceUndo < 95ULL) {
+                        // Still inside rapid Ctrl+Z / Ctrl+Y debounce window: yield CSP main thread!
+                        SetTimer(hwnd_, kTimerCommitSyncId, 110, nullptr);
+                    } else if (directPollInFlight_.load(std::memory_order_acquire)) {
                         SetTimer(hwnd_, kTimerCommitSyncId, 30, nullptr);
                     } else {
                         needFullSweepAfterStroke_ = false;
@@ -1472,16 +1476,24 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 updateCursorOverlay();
             }
             if (directRasterMode_) {
-                const uint64_t nowTick = GetTickCount64();
-                const bool duePostStroke = (needFullSweepAfterStroke_ && nowTick >= fullSweepDueTick_);
-                const bool recentUndo    = (CspProcessBridge::instance().msSinceLastUndoKey() < 800ULL);
-                const bool recentAction  = (CspProcessBridge::instance().msSinceLastEditAction() < 1200ULL);
-                // Safety net for non-Undo ops (e.g. custom hotkeys toggling layer visibility/properties):
-                // 450ms while actively using CSP (idle >1000ms still returns at 0.00% CPU inside pollActiveNativeLayerDirect).
-                const uint64_t idleSweepMs = CspDirectRasterBridge::instance().isCommitObserverActive() ? 450ULL : 400ULL;
-                if (!initialDirectPushDone_ || duePostStroke || recentUndo || recentAction ||
-                    (nowTick - lastFullSweepTick_) >= idleSweepMs) {
-                    pollActiveNativeLayerDirect(false);
+                const uint64_t nowTick   = GetTickCount64();
+                const uint64_t sinceUndo = CspProcessBridge::instance().msSinceLastUndoKey();
+                const bool undoDebouncing = (sinceUndo < 150ULL);
+                if (!undoDebouncing) {
+                    const bool duePostStroke = (needFullSweepAfterStroke_ && nowTick >= fullSweepDueTick_);
+                    const bool observerOn    = CspDirectRasterBridge::instance().isCommitObserverActive();
+                    // Only poll aggressively via timer when SubmitUndo commit observer is unavailable;
+                    // when observer is active, SubmitUndo + debounced Undo timer handle commits without
+                    // hammering CSP's main thread every 100ms for 800~1200ms after each Undo/stroke!
+                    const bool fallbackRecentEdit = !observerOn &&
+                        (CspProcessBridge::instance().msSinceLastEditAction() < 900ULL || sinceUndo < 600ULL);
+                    // Safety net for non-Undo ops (e.g. custom hotkeys toggling layer visibility/properties):
+                    // 450ms while actively using CSP (idle >1000ms still returns at 0.00% CPU inside pollActiveNativeLayerDirect).
+                    const uint64_t idleSweepMs = observerOn ? 450ULL : 400ULL;
+                    if (!initialDirectPushDone_ || duePostStroke || fallbackRecentEdit ||
+                        (nowTick - lastFullSweepTick_) >= idleSweepMs) {
+                        pollActiveNativeLayerDirect(false);
+                    }
                 }
                 // Flush any deferred/failed remote writes promptly (e.g. after returning to collab tab)
                 bool hasDeferredWrites = false;
@@ -1489,7 +1501,7 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                     std::lock_guard<std::mutex> lk(directSyncMutex_);
                     hasDeferredWrites = !failedRemoteWriteRects_.empty();
                 }
-                if (hasDeferredWrites) {
+                if (hasDeferredWrites && !undoDebouncing) {
                     retryFailedRemoteWritesDirect();
                 }
                 return 0;
@@ -1785,10 +1797,12 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             retryFailedRemoteWritesDirect();
         } else {
             // Keyboard shortcut wakeup (Ctrl+Z / Ctrl+Y / Delete / Backspace):
-            // Wait 25ms for CSP to finish applying the shortcut before reading the offscreen.
+            // Debounce Undo/Redo by 110ms so CSP finishes local undo/repaint with zero main-thread
+            // contention (and rapid multi-Ctrl+Z bursts coalesce into a single clean sync!).
             cspKeyWakeupQueued_->store(false, std::memory_order_release);
             if (compactMode_ && directRasterMode_ && client_.isConnected()) {
-                SetTimer(hwnd_, kTimerCommitSyncId, 25, nullptr);
+                const bool isUndoKey = (CspProcessBridge::instance().msSinceLastUndoKey() < 200ULL);
+                SetTimer(hwnd_, kTimerCommitSyncId, isUndoKey ? 110 : 25, nullptr);
             }
         }
         return 0;

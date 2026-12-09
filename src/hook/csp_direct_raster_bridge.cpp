@@ -370,9 +370,10 @@ void CspDirectRasterBridge::buildWrapper(TriglavOffscreenWrapper& wrap,
 }
 
 bool CspDirectRasterBridge::resolveLayerOffscreen(uintptr_t layerObj, uint16_t canvasW, uint16_t canvasH,
-                                                  uintptr_t& outOffPtr, uintptr_t& outOffCtrl) {
+                                                  uintptr_t& outOffPtr, uintptr_t& outOffCtrl,
+                                                  bool assumeAliveOnMainThread) {
     if (!isReady() || layerObj <= 0x10000000ULL || canvasW == 0 || canvasH == 0) return false;
-    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, 0)) return false;
+    if (!assumeAliveOnMainThread && !CspNativeBridge::instance().isNativeLayerAlive(layerObj, 0)) return false;
 
     int off = layerOffscreenOffset_.load(std::memory_order_relaxed);
     if (off >= 0) {
@@ -676,10 +677,11 @@ bool CspDirectRasterBridge::readNativeLayerRectRGBA(uintptr_t layerObj, uint16_t
 bool CspDirectRasterBridge::writeNativeLayerRectRGBA(uintptr_t layerObj, uintptr_t layerCtrl,
                                                      uint16_t canvasW, uint16_t canvasH,
                                                      int x, int y, int w, int h, const uint8_t* rgba,
-                                                     bool notify) {
+                                                     bool notify,
+                                                     bool assumeAliveOnMainThread) {
     if (!rgba || w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > canvasW || y + h > canvasH) return false;
     uintptr_t offPtr = 0, offCtrl = 0;
-    if (!resolveLayerOffscreen(layerObj, canvasW, canvasH, offPtr, offCtrl)) return false;
+    if (!resolveLayerOffscreen(layerObj, canvasW, canvasH, offPtr, offCtrl, assumeAliveOnMainThread)) return false;
 
     TriglavOffscreenWrapper wrap{};
     buildWrapper(wrap, offPtr, offCtrl, true);
@@ -700,14 +702,15 @@ bool CspDirectRasterBridge::writeNativeLayerRectRGBA(uintptr_t layerObj, uintptr
     }
 
     if (ok && notify && layerCtrl != 0) {
-        notifyLayerChangedOnMainThread(layerObj, layerCtrl);
+        notifyLayerChangedOnMainThread(layerObj, layerCtrl, assumeAliveOnMainThread);
     }
     return ok;
 }
 
-bool CspDirectRasterBridge::notifyLayerChangedOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl) {
+bool CspDirectRasterBridge::notifyLayerChangedOnMainThread(uintptr_t layerObj, uintptr_t layerCtrl,
+                                                           bool assumeAliveOnMainThread) {
     if (!cspPtrsReady_.load() || layerObj <= 0x10000000ULL || layerCtrl <= 0x10000000ULL) return false;
-    if (!CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
+    if (!assumeAliveOnMainThread && !CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
     void* ctrlObj = nullptr;
     void* ctrlRef = nullptr;
     if (!readControllerRoot(controllerRoot_, ctrlObj, ctrlRef)) return false;
