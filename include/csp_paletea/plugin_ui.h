@@ -419,6 +419,7 @@ private:
     std::string toastText_;
     enum class CollabCanvasState : uint8_t { Normal = 0, SwitchedAway = 1, Closed = 2 };
     CollabCanvasState collabCanvasState_ = CollabCanvasState::Normal;
+    uint64_t          lastPingSentTick_  = 0;
 
     std::string lastJoinHost_;
     uint16_t    lastJoinPort_      = kDefaultPort;

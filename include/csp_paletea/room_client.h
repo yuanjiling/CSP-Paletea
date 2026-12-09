@@ -95,6 +95,8 @@ public:
     bool sendUndo();
     bool sendRedo();
     bool sendCursorMove(uint32_t layerId, float x, float y, bool drawing);
+    bool sendPing();
+    int32_t pingMs() const;
     bool sendCloseRoom();
     bool sendCloseRoomAndWait(uint32_t timeoutMs = 1500);
     bool uploadBaseProjectFile(const std::string& fileName,
@@ -146,6 +148,8 @@ private:
     std::atomic<uint8_t>   hostUserId_{0};
     std::atomic<uint64_t>  hostToken_{0};
     std::atomic<uint32_t>  lastSeq_{0};
+    std::atomic<int32_t>   pingMs_{-1};
+    std::atomic<uint64_t>  lastPongTimeMs_{0};
     std::atomic<uint32_t>  nextClientOpId_{1};
     std::atomic<uintptr_t> sock_{~uintptr_t(0)};
     std::mutex             sendMutex_;

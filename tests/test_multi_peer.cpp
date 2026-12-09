@@ -3013,7 +3013,15 @@ int main() {
                hiParent == rootFolderId,
                "Bulk-imported existing project preserves exact folder & nested subfolder parentLayerId from treePath");
 
+        // 50. Verify lock-free Ping/Pong RTT measurement and clean reset on disconnect
+        EXPECT(hostCli.pingMs() == -1, "pingMs starts unset (-1) before first Ping");
+        EXPECT(hostCli.sendPing(), "sendPing sends lightweight Ping frame");
+        EXPECT(waitUntil([&]() { return hostCli.pingMs() >= 1; }),
+               "RoomServer replies with Pong and RoomClient computes valid RTT (>= 1ms)");
+        EXPECT(hostCli.pingMs() < 1000, "Localhost Ping/Pong RTT is sub-second");
+
         hostCli.disconnect();
+        EXPECT(hostCli.pingMs() == -1, "pingMs resets cleanly to -1 after disconnect");
         fsrv.stop();
     }
 

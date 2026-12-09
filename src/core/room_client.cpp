@@ -211,6 +211,8 @@ bool RoomClient::connectInternal(const std::string& host, uint16_t port,
     closedByHost_.store(false);
     snapshotInProgress_.store(false, std::memory_order_release);
     welcomeHasProjectMeta_.store(false, std::memory_order_release);
+    pingMs_.store(-1, std::memory_order_release);
+    lastPongTimeMs_.store(0, std::memory_order_release);
     roomHasBaseProject_.store(false, std::memory_order_release);
     roomBaseProjectCrc32_.store(0, std::memory_order_release);
     {
@@ -310,6 +312,8 @@ void RoomClient::disconnect() {
     bool wasConnected = connected_.exchange(false);
     snapshotInProgress_.store(false, std::memory_order_release);
     welcomeHasProjectMeta_.store(false, std::memory_order_release);
+    pingMs_.store(-1, std::memory_order_release);
+    lastPongTimeMs_.store(0, std::memory_order_release);
     roomHasBaseProject_.store(false, std::memory_order_release);
     roomBaseProjectCrc32_.store(0, std::memory_order_release);
     closeConfirmCv_.notify_all();
@@ -646,6 +650,34 @@ bool RoomClient::sendCursorMove(uint32_t layerId, float x, float y, bool drawing
     f.header.type = MsgType::CursorMove;
     f.payload = encodeCursorMove(layerId, x, y, drawing);
     return sendFrame(f);
+}
+
+bool RoomClient::sendPing() {
+    if (!connected_.load(std::memory_order_acquire)) return false;
+    const uint64_t nowUs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    ByteWriter bw;
+    bw.writeU64(nowUs);
+    Frame f;
+    f.header.type = MsgType::Ping;
+    f.payload = bw.take();
+    return sendFrame(f);
+}
+
+int32_t RoomClient::pingMs() const {
+    const int32_t val = pingMs_.load(std::memory_order_acquire);
+    if (val < 0) return -1;
+    const uint64_t lastMs = lastPongTimeMs_.load(std::memory_order_acquire);
+    if (lastMs == 0) return -1;
+    const uint64_t nowMs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    // Expire stale RTT readings if no Pong arrived in the last 10 seconds
+    if (nowMs >= lastMs && (nowMs - lastMs) > 10000ULL) {
+        return -1;
+    }
+    return val;
 }
 
 bool RoomClient::sendCloseRoom() {
@@ -1153,6 +1185,26 @@ void RoomClient::handleFrame(const Frame& frame) {
                         remoteDirtyCanvas = true;
                         markRemoteDirty(cmd.layerId, cmd.x, cmd.y, cmd.w, cmd.h);
                     }
+                }
+            }
+            break;
+        }
+        case MsgType::Pong: {
+            ByteReader br(frame.payload);
+            uint64_t sentUs = 0;
+            if (br.readU64(sentUs)) {
+                const uint64_t nowUs = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                if (nowUs >= sentUs) {
+                    const uint64_t diffUs = nowUs - sentUs;
+                    int32_t sampleMs = static_cast<int32_t>((diffUs + 500ULL) / 1000ULL);
+                    if (sampleMs < 1) sampleMs = 1;
+                    if (sampleMs > 9999) sampleMs = 9999;
+                    const int32_t prev = pingMs_.load(std::memory_order_acquire);
+                    const int32_t smoothed = (prev < 0) ? sampleMs : ((prev * 2 + sampleMs + 1) / 3);
+                    lastPongTimeMs_.store(nowUs / 1000ULL, std::memory_order_release);
+                    pingMs_.store(smoothed, std::memory_order_release);
                 }
             }
             break;

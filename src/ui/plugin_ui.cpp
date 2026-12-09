@@ -781,6 +781,26 @@ void TeaDrawWindow::paintBackgroundAndCards(HDC hdc, int w, int h) {
                 : (L"在线 · " + std::to_wstring(client_.getPeerList().size()) + L"人");
             RECT mRc{S(24), S(2), w - S(72), h - S(2)};
             DrawTextW(memDC, miniLabel.c_str(), -1, &mRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            // Subtle color-coded RTT pill right next to "在线 · N人" (hidden for local direct host)
+            if (!reconnecting_ && !server_.isRunning()) {
+                const int32_t rtt = client_.pingMs();
+                if (rtt >= 0) {
+                    SIZE lblSz{};
+                    GetTextExtentPoint32W(memDC, miniLabel.c_str(), static_cast<int>(miniLabel.size()), &lblSz);
+                    const int pingX = S(24) + lblSz.cx + S(6);
+                    if (pingX < w - S(94)) {
+                        std::wstring pingTxt = (rtt > 999) ? L"999+ms" : (std::to_wstring(rtt) + L"ms");
+                        COLORREF pingCol = (rtt < 80) ? theme_.greenText
+                                         : (rtt < 180) ? RGB(251, 146, 60)
+                                                       : RGB(248, 113, 113);
+                        SelectObject(memDC, fontSmall_);
+                        SetTextColor(memDC, pingCol);
+                        RECT pRc{pingX, S(3), w - S(72), h - S(2)};
+                        DrawTextW(memDC, pingTxt.c_str(), -1, &pRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    }
+                }
+            }
         } else {
             // Normal compact header: subtle status dot + CSP茶绘 + online/reconnect status
             COLORREF dotCol = reconnecting_
@@ -803,6 +823,26 @@ void TeaDrawWindow::paintBackgroundAndCards(HDC hdc, int w, int h) {
                     : (disconnectedAlert_ ? L"已断开" : L"CSP茶绘"));
             RECT hdrRc{S(22), S(4), w - S(96), S(28)};
             DrawTextW(memDC, hdrTxt.c_str(), -1, &hdrRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            // Subtle color-coded RTT pill right next to "在线 · N人" (hidden for local direct host)
+            if (isLiveConn && !reconnecting_ && !server_.isRunning()) {
+                const int32_t rtt = client_.pingMs();
+                if (rtt >= 0) {
+                    SIZE lblSz{};
+                    GetTextExtentPoint32W(memDC, hdrTxt.c_str(), static_cast<int>(hdrTxt.size()), &lblSz);
+                    const int pingX = S(22) + lblSz.cx + S(7);
+                    if (pingX < w - S(118)) {
+                        std::wstring pingTxt = (rtt > 999) ? L"999+ms" : (std::to_wstring(rtt) + L"ms");
+                        COLORREF pingCol = (rtt < 80) ? theme_.greenText
+                                         : (rtt < 180) ? RGB(251, 146, 60)
+                                                       : RGB(248, 113, 113);
+                        SelectObject(memDC, fontSmall_);
+                        SetTextColor(memDC, pingCol);
+                        RECT pRc{pingX, S(5), w - S(96), S(28)};
+                        DrawTextW(memDC, pingTxt.c_str(), -1, &pRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    }
+                }
+            }
 
             // Inner CSP surface card
             RECT cardRc{S(6), S(30), w - S(6), h - S(6)};
@@ -1279,6 +1319,14 @@ void TeaDrawWindow::refreshState() {
         if (directRasterMode_ && client_.isConnected()) {
             syncDirectNativeLayers();
             retryFailedRemoteWritesDirect();
+            // Periodic lightweight Ping/Pong RTT measurement (skip for local direct host and during snapshot load)
+            if (!server_.isRunning() && !client_.snapshotInProgress()) {
+                const uint64_t nowTick = GetTickCount64();
+                if (lastPingSentTick_ == 0 || (nowTick - lastPingSentTick_) >= 3000ULL) {
+                    lastPingSentTick_ = nowTick;
+                    client_.sendPing();
+                }
+            }
             // Track whether the bound collaboration canvas is currently active, switched away, or closed
             uintptr_t boundSnap = 0;
             {

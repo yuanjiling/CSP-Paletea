@@ -68,6 +68,8 @@ struct RoomServer::ClientConn {
     std::deque<std::shared_ptr<const std::vector<uint8_t>>> postSnapshotBuffer;
     size_t                  postSnapshotBufferedBytes = 0;
     std::unordered_map<uint8_t, std::shared_ptr<const std::vector<uint8_t>>> latestCursors;
+    // Dedicated drop-oldest Pong slot: never blocked by snapshots/tiles and never triggers the 64 MiB cap!
+    std::shared_ptr<const std::vector<uint8_t>> latestPong;
 
     // Zero-copy streaming of optional .clip base project file (low priority; never blocks live strokes!)
     std::shared_ptr<const std::vector<uint8_t>> bulkProjectBytes;
@@ -421,6 +423,7 @@ void RoomServer::clientSendLoop(std::shared_ptr<ClientConn> conn) {
             std::unique_lock<std::mutex> lk(conn->queueMutex);
             conn->queueCv.wait(lk, [&]() {
                 return conn->closed.load(std::memory_order_acquire) ||
+                       conn->latestPong != nullptr ||
                        !conn->highQueue.empty() ||
                        !conn->latestCursors.empty() ||
                        (conn->bulkProjectBytes && conn->bulkProjectOffset < conn->bulkProjectBytes->size()) ||
@@ -428,7 +431,9 @@ void RoomServer::clientSendLoop(std::shared_ptr<ClientConn> conn) {
             });
             if (conn->closed.load(std::memory_order_acquire)) break;
 
-            if (!conn->highQueue.empty()) {
+            if (conn->latestPong) {
+                pkt = std::move(conn->latestPong);
+            } else if (!conn->highQueue.empty()) {
                 pkt = std::move(conn->highQueue.front());
                 conn->highQueue.pop_front();
                 conn->highQueuedBytes -= pkt->size();
@@ -504,6 +509,24 @@ void RoomServer::clientLoop(std::shared_ptr<ClientConn> conn, std::shared_ptr<Fr
             if (!recvAllPaleteaSocketWhile(s, frame.payload.data(), frame.header.payloadSize, shouldStop)) {
                 break;
             }
+        }
+        if (frame.header.type == MsgType::Ping) {
+            if (conn->userId != 0 && frame.payload.size() == sizeof(uint64_t)) {
+                Frame pong;
+                pong.header.type   = MsgType::Pong;
+                pong.header.userId = conn->userId;
+                pong.header.seq    = 0;
+                pong.payload       = frame.payload;
+                auto wire = std::make_shared<const std::vector<uint8_t>>(encodeFrame(pong));
+                {
+                    std::lock_guard<std::mutex> lk(conn->queueMutex);
+                    if (!conn->closed.load(std::memory_order_acquire)) {
+                        conn->latestPong = std::move(wire);
+                    }
+                }
+                conn->queueCv.notify_one();
+            }
+            continue;
         }
         handleClientFrame(conn, frame);
     }
@@ -960,12 +983,12 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
             uint32_t bestParentId = 0;
             size_t   bestPathLen  = 0;
             for (const auto& existing : canvas_.layers()) {
-                if (!existing.meta.isFolder || existing.meta.treePath.empty()) continue;
+                if (!existing.meta.isFolder || existing.meta.ownerUserId != uid || existing.meta.treePath.empty()) continue;
                 const std::string& fp = existing.meta.treePath;
                 if (meta.treePath.size() > fp.size() + 1 &&
                     meta.treePath[fp.size()] == '/' &&
                     meta.treePath.compare(0, fp.size(), fp) == 0 &&
-                    fp.size() > bestPathLen) {
+                    fp.size() >= bestPathLen) {
                     bestPathLen  = fp.size();
                     bestParentId = existing.meta.layerId;
                 }

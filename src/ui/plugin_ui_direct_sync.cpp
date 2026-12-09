@@ -1921,7 +1921,13 @@ void TeaDrawWindow::applyRemoteDirtyRectsToDirectCsp() {
                 }
 
                 // Single O(1)/zero-alloc liveness verification for the entire atomic main-thread batch!
+                // If temporarily missing (e.g. local Ctrl+Z just popped a teammate's layer that will auto-restore),
+                // requeue all rects so no remote strokes are ever dropped!
                 if (!native.isNativeLayerAlive(nPtr, nCtrl)) {
+                    std::lock_guard<std::mutex> lk(directSyncMutex_);
+                    for (const auto& bi : *batch) {
+                        queueFailedRemoteWriteLocked(rid, bi.x, bi.y, bi.w, bi.h, 1);
+                    }
                     return;
                 }
 
@@ -2102,6 +2108,12 @@ void TeaDrawWindow::retryFailedRemoteWritesDirect() {
             }
 
             if (!native.isNativeLayerAlive(nPtr, nCtrl)) {
+                std::lock_guard<std::mutex> lk(directSyncMutex_);
+                for (const auto& rbi : *batch) {
+                    if (rbi.meta.attempts < 5) {
+                        queueFailedRemoteWriteLocked(rid, rbi.meta.x, rbi.meta.y, rbi.meta.w, rbi.meta.h, rbi.meta.attempts + 1);
+                    }
+                }
                 return;
             }
 
@@ -2942,6 +2954,10 @@ void TeaDrawWindow::handleDirectReadResult(DirectReadPayload* payload) {
                 return;
             }
             if (!native.isNativeLayerAlive(restorePtr, restoreCtrl)) {
+                std::lock_guard<std::mutex> lk(directSyncMutex_);
+                for (const auto& rr : *sharedRestore) {
+                    queueFailedRemoteWriteLocked(rid, rr.x, rr.y, rr.w, rr.h, 1);
+                }
                 return;
             }
             bool anyOk = false;

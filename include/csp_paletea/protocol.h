@@ -55,8 +55,10 @@ enum class MsgType : uint8_t {
     ProjectFileBegin = 45, // S -> C: fileName, totalBytes(u32), crc32(u32)
     ProjectFileChunk = 46, // S -> C: offset(u32), chunkBytes[]
 
-    // Ephemeral Presence
+    // Ephemeral Presence & Latency Heartbeat
     CursorMove    = 50,  // C <-> S: layerId, x, y, drawing
+    Ping          = 51,  // C -> S: uint64_t clientTimestampUs
+    Pong          = 52,  // S -> C: uint64_t echoed clientTimestampUs
 
     // Chat / System Notice
     SystemNotice  = 60,  // S -> C: utf8 message

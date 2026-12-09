@@ -1540,6 +1540,7 @@ void TeaDrawWindow::onDisconnect() {
     }
     collapsedMini_ = false;
     collabCanvasState_ = CollabCanvasState::Normal;
+    lastPingSentTick_  = 0;
     roomNetBadgeText_.clear();
     hostShareableIPs_.clear();
     hostShareableIPIdx_ = 0;
