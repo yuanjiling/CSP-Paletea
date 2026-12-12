@@ -2,6 +2,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <algorithm>
 #include <chrono>
 
@@ -22,6 +23,12 @@ struct ClientWsaGuard {
 void ensureClientWsa() {
     static ClientWsaGuard guard;
     (void)guard;
+}
+
+uint64_t steadyNowMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 bool sendAll(SOCKET s, const uint8_t* data, size_t len) {
@@ -181,7 +188,15 @@ bool RoomClient::connectInternal(const std::string& host, uint16_t port,
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
     int keepalive = 1;
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
-    DWORD sndTimeoutMs = 5000;
+    {
+        tcp_keepalive ka{};
+        ka.onoff             = 1;
+        ka.keepalivetime     = 10000; // Probe after 10s idle (instead of Windows' 2-hour default)
+        ka.keepaliveinterval = 2000;  // Retry every 2s
+        DWORD bytesReturned = 0;
+        WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &bytesReturned, nullptr, nullptr);
+    }
+    DWORD sndTimeoutMs = static_cast<DWORD>(sendTimeoutMs_.load(std::memory_order_acquire));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTimeoutMs), sizeof(sndTimeoutMs));
 
     {
@@ -213,16 +228,14 @@ bool RoomClient::connectInternal(const std::string& host, uint16_t port,
     welcomeHasProjectMeta_.store(false, std::memory_order_release);
     pingMs_.store(-1, std::memory_order_release);
     lastPongTimeMs_.store(0, std::memory_order_release);
+    serverSupportsPong_.store(false, std::memory_order_release);
+    lastServerRxMs_.store(steadyNowMs(), std::memory_order_release);
+    firstUnansweredPingMs_.store(0, std::memory_order_release);
     roomHasBaseProject_.store(false, std::memory_order_release);
     roomBaseProjectCrc32_.store(0, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         roomBaseProjectName_.clear();
-        lastAckedReorderOpId_ = 0;
-        lastAckedMetaOpIdByLayer_.clear();
-    }
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
         lastAckedReorderOpId_ = 0;
         lastAckedMetaOpIdByLayer_.clear();
     }
@@ -306,7 +319,7 @@ void RoomClient::cancelPendingConnect() {
     connectCancel_.store(true, std::memory_order_release);
 }
 
-void RoomClient::disconnect() {
+void RoomClient::disconnect(CanvasEngine* retiredCanvas) {
     connectCancel_.store(true, std::memory_order_release);
     connGen_.fetch_add(1, std::memory_order_acq_rel);
     bool wasConnected = connected_.exchange(false);
@@ -314,6 +327,9 @@ void RoomClient::disconnect() {
     welcomeHasProjectMeta_.store(false, std::memory_order_release);
     pingMs_.store(-1, std::memory_order_release);
     lastPongTimeMs_.store(0, std::memory_order_release);
+    serverSupportsPong_.store(false, std::memory_order_release);
+    lastServerRxMs_.store(0, std::memory_order_release);
+    firstUnansweredPingMs_.store(0, std::memory_order_release);
     roomHasBaseProject_.store(false, std::memory_order_release);
     roomBaseProjectCrc32_.store(0, std::memory_order_release);
     closeConfirmCv_.notify_all();
@@ -344,6 +360,7 @@ void RoomClient::disconnect() {
     }
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
+        if (retiredCanvas) std::swap(*retiredCanvas, canvas_);
         lastAckedReorderOpId_ = 0;
         lastAckedMetaOpIdByLayer_.clear();
     }
@@ -555,11 +572,30 @@ void RoomClient::sendLoop() {
             SOCKET s = static_cast<SOCKET>(sock_.load(std::memory_order_acquire));
             if (s == INVALID_SOCKET || !sendAll(s, wire.data(), wire.size())) {
                 if (s != INVALID_SOCKET) shutdown(s, SD_BOTH);
+                notifyTransportLost();
                 break;
             }
         }
     }
     sendSpaceCv_.notify_all();
+}
+
+void RoomClient::notifyTransportLost() {
+    const bool wasConn = connected_.exchange(false, std::memory_order_acq_rel);
+    sendQueueCv_.notify_all();
+    sendSpaceCv_.notify_all();
+    closeConfirmCv_.notify_all();
+    if (wasConn) {
+        ClientCallbacks cb;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            cb = callbacks_;
+        }
+        if (cb.onStatusChanged) cb.onStatusChanged("已断开连接");
+        if (!closedByHost_.load(std::memory_order_acquire) && cb.onDisconnectedUnexpectedly) {
+            cb.onDisconnectedUnexpectedly();
+        }
+    }
 }
 
 bool RoomClient::sendCreateLayer(const std::string& name, bool allowOthersEdit) {
@@ -662,7 +698,10 @@ bool RoomClient::sendPing() {
     Frame f;
     f.header.type = MsgType::Ping;
     f.payload = bw.take();
-    return sendFrame(f);
+    if (!sendFrame(f)) return false;
+    uint64_t expectedZero = 0;
+    firstUnansweredPingMs_.compare_exchange_strong(expectedZero, nowUs / 1000ULL, std::memory_order_acq_rel);
+    return true;
 }
 
 int32_t RoomClient::pingMs() const {
@@ -823,10 +862,31 @@ void RoomClient::recvLoop() {
             tv.tv_usec = 50 * 1000;
             int sel = select(0, &readSet, nullptr, nullptr, &tv);
             if (sel < 0) return false;
-            if (sel == 0) continue;
+            if (sel == 0) {
+                // Dead half-open link detection: if server is known to support Pong, no snapshot is loading,
+                // and both our unanswered Ping and last received server packet exceed heartbeatTimeoutMs_,
+                // tear down the zombie socket so seamless auto-reconnect triggers immediately!
+                if (serverSupportsPong_.load(std::memory_order_acquire) &&
+                    !snapshotInProgress_.load(std::memory_order_acquire)) {
+                    const uint64_t pendingPing = firstUnansweredPingMs_.load(std::memory_order_acquire);
+                    const uint64_t hbTimeout   = heartbeatTimeoutMs_.load(std::memory_order_acquire);
+                    if (pendingPing != 0 && hbTimeout > 0) {
+                        const uint64_t nowMs  = steadyNowMs();
+                        const uint64_t lastRx = lastServerRxMs_.load(std::memory_order_acquire);
+                        if (nowMs >= pendingPing && (nowMs - pendingPing) >= hbTimeout &&
+                            (lastRx == 0 || (nowMs >= lastRx && (nowMs - lastRx) >= hbTimeout))) {
+                            shutdown(s, SD_BOTH);
+                            return false;
+                        }
+                    }
+                }
+                continue;
+            }
             int n = recv(s, reinterpret_cast<char*>(buf + got),
                          static_cast<int>(std::min<size_t>(len - got, 65536)), 0);
             if (n <= 0) return false;
+            lastServerRxMs_.store(steadyNowMs(), std::memory_order_release);
+            firstUnansweredPingMs_.store(0, std::memory_order_release);
             got += static_cast<size_t>(n);
         }
         return true;
@@ -852,19 +912,7 @@ void RoomClient::recvLoop() {
         handleFrame(frame);
     }
 
-    bool wasConn = connected_.exchange(false);
-    sendQueueCv_.notify_all();
-    sendSpaceCv_.notify_all();
-    closeConfirmCv_.notify_all();
-    if (wasConn) {
-        ClientCallbacks cb;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            cb = callbacks_;
-        }
-        if (cb.onStatusChanged) cb.onStatusChanged("已断开连接");
-        if (!closedByHost_.load() && cb.onDisconnectedUnexpectedly) cb.onDisconnectedUnexpectedly();
-    }
+    notifyTransportLost();
 }
 
 void RoomClient::handleFrame(const Frame& frame) {
@@ -1203,6 +1251,8 @@ void RoomClient::handleFrame(const Frame& frame) {
                     if (sampleMs > 9999) sampleMs = 9999;
                     const int32_t prev = pingMs_.load(std::memory_order_acquire);
                     const int32_t smoothed = (prev < 0) ? sampleMs : ((prev * 2 + sampleMs + 1) / 3);
+                    serverSupportsPong_.store(true, std::memory_order_release);
+                    firstUnansweredPingMs_.store(0, std::memory_order_release);
                     lastPongTimeMs_.store(nowUs / 1000ULL, std::memory_order_release);
                     pingMs_.store(smoothed, std::memory_order_release);
                 }

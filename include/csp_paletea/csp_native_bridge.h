@@ -81,6 +81,7 @@ public:
     // Loads RVAs from CSPAddrTable.json (located next to CLIPStudioPaint.exe or DLL)
     bool initialize(HINSTANCE pluginModule);
     bool isReady() const { return initialized_; }
+    bool isUdm405() const { return udm405_; }
     std::string cspVersion() const { return cspVersion_; }
 
     // Safe memory readability check (via VirtualQuery, never crashes CSP)
@@ -146,6 +147,7 @@ private:
     bool readLayerAt(uintptr_t layerObjPtr, uintptr_t layerRefPtr, NativeCspLayerInfo& out) const;
 
     bool        initialized_ = false;
+    bool        udm405_ = false;
     std::string cspVersion_;
     uintptr_t   moduleBase_  = 0;
     NativeLayerLayoutOffsets layoutOffsets_{};

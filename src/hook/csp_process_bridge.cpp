@@ -196,15 +196,15 @@ void CspProcessBridge::fireCommitWakeup() {
     if (cb) cb();
 }
 
-bool CspProcessBridge::runOnCspMainThread(std::function<void()> task) {
+bool CspProcessBridge::runOnCspMainThread(std::function<void()> task, const char* file, unsigned line) {
     if (!cspMainHwnd_ || !IsWindow(cspMainHwnd_) || !task) return false;
-    {
-        std::lock_guard<std::mutex> lock(taskMutex_);
-        mainThreadTasks_.push_back(std::move(task));
-    }
+    std::lock_guard<std::mutex> lock(taskMutex_);
+    mainThreadTasks_.push_back({std::move(task), GetTickCount64(), file, line});
     if (!drainPosted_.exchange(true, std::memory_order_acq_rel)) {
         if (!PostMessageW(cspMainHwnd_, WM_CSP_RUN_TASK, 0, 0)) {
+            mainThreadTasks_.pop_back();
             drainPosted_.store(false, std::memory_order_release);
+            return false;
         }
     }
     return true;
@@ -278,7 +278,14 @@ bool CspProcessBridge::triggerSyncFilterIfIdle() {
 }
 
 void CspProcessBridge::drainMainThreadTasks() {
-    drainPosted_.store(false, std::memory_order_release);
+    // Work posted by a running task (including the next raster strip) belongs
+    // to a later message, even when several jobs are already queued.
+    size_t remaining = 0;
+    {
+        std::lock_guard<std::mutex> lock(taskMutex_);
+        remaining = mainThreadTasks_.size();
+        drainPosted_.store(false, std::memory_order_release);
+    }
 
     LARGE_INTEGER freq{}, start{}, now{};
     QueryPerformanceFrequency(&freq);
@@ -289,22 +296,33 @@ void CspProcessBridge::drainMainThreadTasks() {
     const bool penDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
     const double budgetMs = penDown ? 4.0 : 8.0;
 
-    int executed = 0;
     bool hasMore = false;
-    while (true) {
-        std::function<void()> fn;
+    while (remaining > 0) {
+        MainThreadTask task{};
         {
             std::lock_guard<std::mutex> lock(taskMutex_);
             if (mainThreadTasks_.empty()) {
                 hasMore = false;
                 break;
             }
-            fn = std::move(mainThreadTasks_.front());
+            task = std::move(mainThreadTasks_.front());
             mainThreadTasks_.pop_front();
             hasMore = !mainThreadTasks_.empty();
         }
-        if (fn) fn();
-        ++executed;
+        const auto begin = GetTickCount64();
+        task.run();
+        const auto end = GetTickCount64();
+        // Log one backlog sample per second, plus every slow host callback.
+        static thread_local uint64_t lastBacklog = 0;
+        if (end - begin >= 100 || (begin - task.queuedAt >= 250 && end - lastBacklog >= 1000)) {
+            lastBacklog = end;
+            const std::string path(task.file);
+            writeHookLog("[CspTask] tick=" + std::to_string(end) + " caller=" +
+                         path.substr(path.find_last_of("/\\") + 1) + ":" + std::to_string(task.line) +
+                         " waitMs=" + std::to_string(begin - task.queuedAt) +
+                         " runMs=" + std::to_string(end - begin) + " batchLeft=" + std::to_string(remaining-1));
+        }
+        --remaining;
 
         if (!hasMore) break;
         QueryPerformanceCounter(&now);

@@ -95,22 +95,51 @@ bool CspNativeBridge::initialize(HINSTANCE pluginModule) {
     if (!hostMod) return false;
     moduleBase_ = reinterpret_cast<uintptr_t>(hostMod);
 
+    const std::string hostVersion = AddrTable::queryModuleFileVersion(hostMod);
+
     // Search for CSPAddrTable.json in:
-    //   1) Next to CLIPStudioPaint.exe (where CSPMOD installs it!)
-    //   2) Next to CSPPaleteaPlugin.dll
+    //   1) Next to CLIPStudioPaint.exe / UDMPaintPRO.exe / UDMPaintEX.exe (where CSPMOD installs it when writable)
+    //   2) %APPDATA%\CSPMOD\AddressTable\CSPAddrTable-<exe>-<ver>.json (CSPMOD fallback for read-only Program Files installs!)
+    //   3) Next to CSPPaleteaPlugin.dll
     std::vector<std::filesystem::path> candidates;
+    std::wstring exeFilename;
     wchar_t exePath[MAX_PATH] = {};
     if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
-        candidates.push_back(std::filesystem::path(exePath).parent_path() / "CSPAddrTable.json");
+        std::filesystem::path exeP(exePath);
+        exeFilename = exeP.filename().wstring();
+        udm405_ = (hostVersion == "4.0.5.0" || hostVersion == "4.0.5") &&
+                  (_wcsicmp(exeFilename.c_str(), L"UDMPaintEX.exe") == 0 ||
+                   _wcsicmp(exeFilename.c_str(), L"UDMPaintPRO.exe") == 0);
+        candidates.push_back(exeP.parent_path() / L"CSPAddrTable.json");
     }
+
+    wchar_t appData[MAX_PATH] = {};
+    DWORD appDataLen = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (appDataLen > 0 && appDataLen < MAX_PATH) {
+        const std::filesystem::path prefDir = std::filesystem::path(appData) / L"CSPMOD" / L"AddressTable";
+        if (!exeFilename.empty() && !hostVersion.empty()) {
+            // CSPMOD drops a trailing ".0" 4th component (e.g. "4.0.5.0" -> "4.0.5")
+            std::string shortVer = hostVersion;
+            if (std::count(shortVer.begin(), shortVer.end(), '.') == 3 &&
+                shortVer.size() > 2 && shortVer.compare(shortVer.size() - 2, 2, ".0") == 0) {
+                shortVer.resize(shortVer.size() - 2);
+            }
+            std::wstring shortVerW(shortVer.begin(), shortVer.end());
+            std::wstring fullVerW(hostVersion.begin(), hostVersion.end());
+            candidates.push_back(prefDir / (L"CSPAddrTable-" + exeFilename + L"-" + shortVerW + L".json"));
+            if (fullVerW != shortVerW) {
+                candidates.push_back(prefDir / (L"CSPAddrTable-" + exeFilename + L"-" + fullVerW + L".json"));
+            }
+        }
+        candidates.push_back(prefDir / L"CSPAddrTable.json");
+    }
+
     if (pluginModule) {
         wchar_t dllPath[MAX_PATH] = {};
         if (GetModuleFileNameW(pluginModule, dllPath, MAX_PATH) > 0) {
-            candidates.push_back(std::filesystem::path(dllPath).parent_path() / "CSPAddrTable.json");
+            candidates.push_back(std::filesystem::path(dllPath).parent_path() / L"CSPAddrTable.json");
         }
     }
-
-    const std::string hostVersion = AddrTable::queryModuleFileVersion(hostMod);
 
     for (const auto& p : candidates) {
         std::ifstream ifs(p);
@@ -557,14 +586,23 @@ namespace {
 std::string cleanCspWindowTitleUtf8(const std::wstring& raw) {
     if (raw.empty()) return {};
     std::wstring s = raw;
-    // Strip trailing " - CLIP STUDIO PAINT..." if present
-    size_t pos = s.find(L" - CLIP STUDIO PAINT");
-    if (pos != std::wstring::npos) {
-        s = s.substr(0, pos);
-    }
-    pos = s.find(L" - Clip Studio Paint");
-    if (pos != std::wstring::npos) {
-        s = s.substr(0, pos);
+    // Strip trailing host app suffix (" - CLIP STUDIO PAINT...", " - 优动漫 PAINT...", " - UDM PAINT...")
+    static const wchar_t* kHostSuffixes[] = {
+        L" - CLIP STUDIO PAINT",
+        L" - Clip Studio Paint",
+        L" - 优动漫 PAINT",
+        L" - 优动漫PAINT",
+        L" - 優動漫 PAINT",
+        L" - 優動漫PAINT",
+        L" - UDM PAINT",
+        L" - UDMPAINT",
+    };
+    for (const wchar_t* suf : kHostSuffixes) {
+        size_t pos = s.find(suf);
+        if (pos != std::wstring::npos) {
+            s = s.substr(0, pos);
+            break;
+        }
     }
 
     auto trimRight = [](std::wstring& str) {
@@ -594,8 +632,25 @@ std::string cleanCspWindowTitleUtf8(const std::wstring& raw) {
         }
     }
 
-    if (s == L"CLIP STUDIO PAINT" || s == L"CLIP STUDIO PAINT EX" ||
-        s == L"CLIP STUDIO PAINT PRO" || s == L"CLIP STUDIO") {
+    // Filter bare host-app window titles when no canvas is open (covers CSP & 优动漫 PAINT PRO/EX/DEBUT)
+    std::wstring compactUpper;
+    compactUpper.reserve(s.size());
+    for (wchar_t ch : s) {
+        if (ch == L' ' || ch == L'\t') continue;
+        if (ch >= L'a' && ch <= L'z') ch = static_cast<wchar_t>(ch - L'a' + L'A');
+        compactUpper.push_back(ch);
+    }
+    if (compactUpper == L"CLIPSTUDIOPAINT"      || compactUpper == L"CLIPSTUDIOPAINTEX"    ||
+        compactUpper == L"CLIPSTUDIOPAINTPRO"   || compactUpper == L"CLIPSTUDIOPAINTDEBUT" ||
+        compactUpper == L"CLIPSTUDIO"           ||
+        compactUpper == L"优动漫PAINT"           || compactUpper == L"优动漫PAINTEX"         ||
+        compactUpper == L"优动漫PAINTPRO"        || compactUpper == L"优动漫PAINTDEBUT"      ||
+        compactUpper == L"优动漫"                ||
+        compactUpper == L"優動漫PAINT"           || compactUpper == L"優動漫PAINTEX"         ||
+        compactUpper == L"優動漫PAINTPRO"        || compactUpper == L"優動漫PAINTDEBUT"      ||
+        compactUpper == L"優動漫"                ||
+        compactUpper == L"UDMPAINT"             || compactUpper == L"UDMPAINTEX"           ||
+        compactUpper == L"UDMPAINTPRO"          || compactUpper == L"UDMPAINTDEBUT") {
         return {};
     }
     return wideToUtf8Local(s.c_str());

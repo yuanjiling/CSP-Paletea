@@ -57,7 +57,8 @@ public:
                           bool autoCreateHostLayer,
                           std::string* outError = nullptr);
     void cancelPendingConnect();
-    void disconnect();
+    // Optionally transfer the old canvas to the caller for off-thread disposal.
+    void disconnect(CanvasEngine* retiredCanvas = nullptr);
 
     bool isConnected() const { return connected_.load(); }
     uint8_t localUserId() const { return localUserId_.load(); }
@@ -103,9 +104,11 @@ public:
                                const std::vector<uint8_t>& bytes,
                                const std::atomic<bool>* cancelFlag = nullptr);
 
-    // Testing helpers (deterministic backpressure & legacy handshake simulation)
+    // Testing helpers (deterministic backpressure, heartbeat timeout & legacy handshake simulation)
     void setMaxSendQueueBytesForTest(size_t maxBytes);
     void setClientCapsForTest(uint32_t caps) { clientCaps_ = caps; }
+    void setHeartbeatTimeoutMsForTest(uint64_t ms) { heartbeatTimeoutMs_.store(ms, std::memory_order_release); }
+    void setSendTimeoutMsForTest(uint32_t ms) { sendTimeoutMs_.store(ms, std::memory_order_release); }
 
     // Push an entire external RGBA layer buffer (e.g. from CSP Triglav FilterRun) as dirty tiles
     bool pushExternalLayerRGBA(uint32_t layerId, const uint8_t* rgba, uint16_t w, uint16_t h);
@@ -125,6 +128,7 @@ private:
     bool connectInternal(const std::string& host, uint16_t port, const HelloExt& helloExt, std::string* outError);
     void recvLoop();
     void sendLoop();
+    void notifyTransportLost();
     void handleFrame(const Frame& frame);
     bool sendFrame(const Frame& frame);
     bool sendFrameSync(const Frame& frame);
@@ -150,6 +154,11 @@ private:
     std::atomic<uint32_t>  lastSeq_{0};
     std::atomic<int32_t>   pingMs_{-1};
     std::atomic<uint64_t>  lastPongTimeMs_{0};
+    std::atomic<bool>      serverSupportsPong_{false};
+    std::atomic<uint64_t>  lastServerRxMs_{0};
+    std::atomic<uint64_t>  firstUnansweredPingMs_{0};
+    std::atomic<uint64_t>  heartbeatTimeoutMs_{15000};
+    std::atomic<uint32_t>  sendTimeoutMs_{15000};
     std::atomic<uint32_t>  nextClientOpId_{1};
     std::atomic<uintptr_t> sock_{~uintptr_t(0)};
     std::mutex             sendMutex_;

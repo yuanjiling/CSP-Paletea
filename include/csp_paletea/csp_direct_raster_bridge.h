@@ -179,7 +179,9 @@ private:
     CspDirectRasterBridge() = default;
 
     struct alignas(8) TriglavOffscreenWrapper {
-        uint64_t q[12]{};
+        // Real CSP/UDM TriglavOffscreenWrapper is 0x98 bytes (19 qwords, with internal shared_ptrs at +0x70..+0x8F).
+        // Zero-pad generously to 192 bytes so CSP never reads uninitialized stack past +0x60.
+        uint64_t q[24]{};
     };
 
     bool resolveLayerOffscreen(uintptr_t layerObj, uint16_t canvasW, uint16_t canvasH,

@@ -137,8 +137,11 @@ bool TeaDrawWindow::create(HINSTANCE hInst, const UILaunchOptions& opts) {
             }
         };
     }
-    cb.onLayersChanged = [targetHwnd]() {
-        if (IsWindow(targetHwnd)) PostMessageW(targetHwnd, WM_APP_LAYERS_DIRTY, 0, 0);
+    cb.onLayersChanged = [targetHwnd, queued = &layerRefreshQueued_]() {
+        // Each refresh reads the latest snapshot, so one pending notification is sufficient.
+        if (queued->exchange(true, std::memory_order_acq_rel)) return;
+        if (!IsWindow(targetHwnd) || !PostMessageW(targetHwnd, WM_APP_LAYERS_DIRTY, 0, 0))
+            queued->store(false, std::memory_order_release);
     };
     cb.onPeersChanged = [targetHwnd]() {
         if (IsWindow(targetHwnd)) PostMessageW(targetHwnd, WM_APP_PEERS_DIRTY, 0, 0);
@@ -239,6 +242,7 @@ void TeaDrawWindow::close() {
     }
     client_.disconnect();
     server_.stop();
+    if (canvasCleanupThread_.joinable()) canvasCleanupThread_.join();
     releaseCursorOverlaySurface();
     if (cursorOverlayHwnd_ && IsWindow(cursorOverlayHwnd_)) {
         DestroyWindow(cursorOverlayHwnd_);
@@ -413,11 +417,13 @@ void TeaDrawWindow::createControls() {
     btnLeave_         = makeBtn(L"离开房间", ID_BTN_LEAVE);
     btnToggleVis_     = makeBtn(L"显示/隐藏", ID_BTN_TOGGLE_VIS);
 
-    // Collaborative layer list (used by standalone Peer-2 Simulator; hidden in native CSP mode)
-    listLayers_  = CreateWindowExW(0, L"LISTBOX", L"",
-                                   WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                                   0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_LIST_LAYERS)), hInst_, nullptr);
-    SendMessageW(listLayers_, WM_SETFONT, reinterpret_cast<WPARAM>(fontBody_), TRUE);
+    // CSP has its own layer panel. Even a hidden LISTBOX processes every item synchronously.
+    if (!compactMode_) {
+        listLayers_ = CreateWindowExW(0, L"LISTBOX", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                                     0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_LIST_LAYERS)), hInst_, nullptr);
+        SendMessageW(listLayers_, WM_SETFONT, reinterpret_cast<WPARAM>(fontBody_), TRUE);
+    }
     btnAddLayer_ = makeBtn(L"+ 新建层", ID_BTN_ADD_LAYER);
 }
 
@@ -465,7 +471,6 @@ void TeaDrawWindow::updateControlVisibility() {
         SetWindowTextW(btnCollapseMini_, collapsedMini_ ? L"展开" : L"—");
 
         // Peer-2 Simulator layer list controls stay hidden in native CSP mode (CSP manages layers natively!)
-        ShowWindow(listLayers_,       SW_HIDE);
         ShowWindow(btnToggleVis_,     SW_HIDE);
         ShowWindow(btnAddLayer_,      SW_HIDE);
 
@@ -1339,6 +1344,7 @@ void TeaDrawWindow::refreshState() {
                 const uintptr_t curDoc = CspNativeBridge::instance().getCurrentDocumentRootPtr();
                 if (curDoc == boundSnap) {
                     collabCanvasState_ = CollabCanvasState::Normal;
+                    resumePendingInitialUploadsIfReady();
                 } else if (curDoc == 0) {
                     collabCanvasState_ = CollabCanvasState::Closed;
                 } else {
@@ -1590,6 +1596,9 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 if (hasDeferredWrites && !undoDebouncing) {
                     retryFailedRemoteWritesDirect();
                 }
+                if (!undoDebouncing) {
+                    resumePendingInitialUploadsIfReady();
+                }
                 return 0;
             }
         }
@@ -1802,6 +1811,8 @@ LRESULT TeaDrawWindow::handleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         handleDirectReadResult(reinterpret_cast<DirectReadPayload*>(lp));
         return 0;
     case WM_APP_LAYERS_DIRTY:
+        // Allow changes during the snapshot to schedule another pass.
+        layerRefreshQueued_.store(false, std::memory_order_release);
         refreshLayerList();
         return 0;
     case WM_APP_PEERS_DIRTY:

@@ -1113,6 +1113,7 @@ void TeaDrawWindow::handleUnexpectedDisconnect() {
         std::lock_guard<std::mutex> lk(sendQueueMutex_);
         sendQueue_.clear();
         initialUploadQueue_.clear();
+        initialUploadInFlight_.store(false, std::memory_order_release);
     }
     directPollInFlight_.store(false, std::memory_order_release);
 
@@ -1564,12 +1565,24 @@ void TeaDrawWindow::onDisconnect() {
     needFullSweepAfterStroke_ = false;
     fullSweepDueTick_         = 0;
     lastFullSweepTick_        = 0;
-    client_.disconnect();
-    server_.stop();
+    // Releasing thousands of sparse tiles during the next room's handshake
+    // blocks both the local server and the client. Retire both snapshots now.
+    CanvasEngine oldClient, oldServer;
+    client_.disconnect(&oldClient);
+    server_.stop(&oldServer);
+    if (!oldClient.layers().empty() || !oldServer.layers().empty()) {
+        if (canvasCleanupThread_.joinable()) canvasCleanupThread_.join();
+        canvasCleanupThread_ = std::thread(
+            [](CanvasEngine clientCanvas, CanvasEngine serverCanvas) {
+                clientCanvas.reset(0, 0);
+                serverCanvas.reset(0, 0);
+            }, std::move(oldClient), std::move(oldServer));
+    }
     activeLayerId_ = 0;
     publishLayerId_ = 0;
     selectNextCreatedLayer_ = false;
     canvasDirtyQueued_.store(false, std::memory_order_relaxed);
+    layerRefreshQueued_.store(false, std::memory_order_relaxed);
     toastText_.clear();
     updateControlVisibility();
 }

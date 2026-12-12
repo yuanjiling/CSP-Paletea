@@ -40,7 +40,8 @@ public:
     void setCommitWakeupCallback(std::function<void()> cb);
 
     // Executes a task safely on CSP's own UI main thread (required for LayerObject::CreateLayer!)
-    bool runOnCspMainThread(std::function<void()> task);
+    bool runOnCspMainThread(std::function<void()> task, const char* file = __builtin_FILE(),
+                            unsigned line = __builtin_LINE());
 
     // Auto-sync trigger: remembers our Triglav Filter's exact WM_COMMAND ID on first run
     // (or falls back to VK_F12 if CSP dispatches menus internally)
@@ -101,7 +102,13 @@ private:
     IatHook     iatGetPointerPenInfo_;
 
     std::mutex                        taskMutex_;
-    std::deque<std::function<void()>> mainThreadTasks_;
+    struct MainThreadTask {
+        std::function<void()> run;
+        uint64_t queuedAt;
+        const char* file;
+        unsigned line;
+    };
+    std::deque<MainThreadTask> mainThreadTasks_;
     std::atomic<bool>                 drainPosted_{false};
 
     std::atomic<uint32_t> lastWmCommandId_{0};

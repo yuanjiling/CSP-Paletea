@@ -87,24 +87,29 @@ private:
         uint64_t pendingMetaSentTick = 0;  // Only used as 8s safety fallback for legacy servers without clientOpId
     };
     struct DirectReadPayload {
+        enum class Source { Initial, Poll, PollEnd };
+        Source source = Source::Poll;
+        uint64_t sessionGen = 0;
+        uintptr_t layerPtr = 0;
         uint32_t roomLayerId = 0;
         uint64_t writeSeq    = 0;
         uint16_t canvasW     = 0;
         uint16_t canvasH     = 0;
         int      ux = 0, uy = 0, uw = 0, uh = 0;
         int      exL = 0, exT = 0, exR = 0, exB = 0;
-        bool     fromPoll          = true;
         bool     isFastBbox        = false;
         bool     undoProtectActive = false;
         std::vector<uint8_t> rectRGBA;
     };
     struct DirectReadSliceJob {
+        bool readNextStrip();
         uint64_t  sessionGen         = 0;
         uintptr_t layerPtr           = 0;
         uintptr_t expectedDocRoot    = 0;
         bool      currentExtentEmpty = false;
         int       nextRowOff         = 0;
         int       stripHeight        = 256;
+        uint64_t  maxStripMs         = 0;
         std::unique_ptr<DirectReadPayload>  payload;
         std::shared_ptr<DirectReadSliceJob> nextJob; // Multi-layer / folder sweep chain!
     };
@@ -120,7 +125,10 @@ private:
     void flushDeferredRemoteLayerDirect(uint32_t roomLayerId);
     void importExistingProjectLayersToRoom(uint16_t cw, uint16_t ch);
     void pumpNextInitialUpload();
+    void requeueInitialUpload(uint64_t sessionGen, uint32_t roomLayerId, uintptr_t nativePtr);
+    void resumePendingInitialUploadsIfReady();
     void uploadInitialNativeLayerPixels(uint32_t roomLayerId, uintptr_t nativePtr, uint16_t cw, uint16_t ch);
+    void pumpInitialUploadSlice(std::shared_ptr<DirectReadSliceJob> job, bool deferFirstSlice = false);
 
     // Host active CSP document & .clip base project helpers
     void refreshTargetDocList(bool forceSelectCurrent = false);
@@ -319,11 +327,13 @@ private:
 
     RoomServer server_;
     RoomClient client_;
+    std::thread canvasCleanupThread_;
 
     uint32_t activeLayerId_ = 0;          // Currently selected layer in the layer list
     uint32_t publishLayerId_ = 0;         // Local user's own layer used by CSP LiveRender flush
     bool     selectNextCreatedLayer_    = false;
     std::atomic<bool> canvasDirtyQueued_{false};
+    std::atomic<bool> layerRefreshQueued_{false};
     std::vector<LayerMeta> cachedLayers_;
 
     // Direct Native CSP Multi-Layer Sync state (sparse 64x64 tiles, zero adjustment layer!)
@@ -371,6 +381,7 @@ private:
         uintptr_t   nativeParentPtr = 0;
         std::string nameUtf8;
         std::string treePath;
+        bool fromProjectImport = false;
     };
     std::deque<PendingLocalNativeLayer>               pendingUserNativeLayers_;
     std::unordered_set<uintptr_t>                     pendingUserNativePtrs_;

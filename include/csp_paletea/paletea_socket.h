@@ -16,6 +16,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #else
 #include <arpa/inet.h>
 #include <cerrno>
@@ -85,6 +86,27 @@ inline void setSocketKeepAlive(PaleteaSocket s) {
     if (s == kInvalidSocket) return;
     int flag = 1;
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&flag), sizeof(flag));
+#ifdef _WIN32
+    tcp_keepalive ka{};
+    ka.onoff             = 1;
+    ka.keepalivetime     = 10000; // Probe after 10s idle (instead of Windows' 2-hour default)
+    ka.keepaliveinterval = 2000;  // Retry every 2s
+    DWORD bytesReturned = 0;
+    WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &bytesReturned, nullptr, nullptr);
+#else
+#ifdef TCP_KEEPIDLE
+    int idle = 10;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+    int intvl = 2;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+    int cnt = 4;
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+#endif
 }
 
 inline void setSocketReuseAddr(PaleteaSocket s) {

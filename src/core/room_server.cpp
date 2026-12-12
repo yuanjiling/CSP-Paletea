@@ -191,7 +191,7 @@ bool RoomServer::adoptSocketWithHello(PaleteaSocket sock, const Frame& helloFram
     }
     setSocketNoDelay(sock);
     setSocketKeepAlive(sock);
-    setSocketSendTimeoutMs(sock, 5000);
+    setSocketSendTimeoutMs(sock, 15000);
     setSocketRecvTimeoutMs(sock, 0);
 
     auto conn = std::make_shared<ClientConn>();
@@ -210,7 +210,7 @@ bool RoomServer::adoptSocketWithHello(PaleteaSocket sock, const Frame& helloFram
     return true;
 }
 
-void RoomServer::stop() {
+void RoomServer::stop(CanvasEngine* retiredCanvas) {
     bool wasRunning = running_.exchange(false);
     // Join acceptThread_ BEFORE closing listenSock_ so accept() never touches a closed handle!
     if (acceptThread_.joinable()) {
@@ -251,6 +251,10 @@ void RoomServer::stop() {
     }
     for (auto& c : conns) {
         c->closeSockOnce();
+    }
+    if (retiredCanvas) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        std::swap(*retiredCanvas, canvas_);
     }
     if (wasRunning) {
         boundPort_.store(0);
@@ -402,7 +406,7 @@ void RoomServer::acceptLoop() {
 
         setSocketNoDelay(cs);
         setSocketKeepAlive(cs);
-        setSocketSendTimeoutMs(cs, 5000);
+        setSocketSendTimeoutMs(cs, 15000);
 
         auto conn = std::make_shared<ClientConn>();
         conn->sock.store(static_cast<uintptr_t>(cs), std::memory_order_release);

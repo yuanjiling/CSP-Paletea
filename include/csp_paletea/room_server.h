@@ -49,7 +49,8 @@ public:
     // Hands an already-accepted socket and its initial Hello frame into a headless room
     bool adoptSocketWithHello(PaleteaSocket sock, const Frame& helloFrame);
 
-    void stop();
+    // Optionally transfer the old canvas after all client loops have stopped.
+    void stop(CanvasEngine* retiredCanvas = nullptr);
 
     bool isRunning() const { return running_.load(); }
     bool isClosedByHost() const { return closedByHost_.load(); }

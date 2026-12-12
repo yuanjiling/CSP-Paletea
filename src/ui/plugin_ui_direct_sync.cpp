@@ -1,8 +1,18 @@
 // Native CSP Multi-Layer Direct Sync Engine (sparse 64x64 tiles, Z-order & folder sync).
 #include "plugin_ui_internal.h"
+#include "csp_paletea/raster_strip.h"
+#include <chrono>
 
 namespace cspdp {
 using namespace ui_internal;
+
+static const char* initialReadPauseReason(uintptr_t expectedDoc) {
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return "pointer";
+    if (CspProcessBridge::instance().msSinceLastUndoKey() < 95ULL) return "undo";
+    if (expectedDoc && CspNativeBridge::instance().getCurrentDocumentRootPtr() != expectedDoc)
+        return "document";
+    return nullptr;
+}
 
 void TeaDrawWindow::flushDeferredRemoteLayerDirect(uint32_t roomLayerId) {
     if (!directRasterMode_ || !client_.isConnected()) return;
@@ -131,39 +141,36 @@ void TeaDrawWindow::importExistingProjectLayersToRoom(uint16_t cw, uint16_t ch) 
         }
         auto allLayers = native.listAllLayersRecursive();
 
-        std::vector<NativeCspLayerInfo> writable;
+        std::vector<NativeCspLayerInfo> importItems;
+        size_t writableCount = 0;
         for (const auto& l : allLayers) {
-            if (!l.isGroup && !isPaperLayerName(l.nameUtf8) && !isExcluded3DLayerName(l.nameUtf8) &&
-                direct.isWritableRasterLayer(l.ptr, cw, ch)) {
-                writable.push_back(l);
+            if (isPaperLayerName(l.nameUtf8) || isExcluded3DLayerName(l.nameUtf8)) continue;
+            if (!l.isGroup) {
+                if (!direct.isWritableRasterLayer(l.ptr, cw, ch)) continue;
+                ++writableCount;
             }
+            importItems.push_back(l);
         }
 
         // If the existing project has no writable raster layers yet (e.g. Paper/Vector/3D only), create one cleanly
-        if (writable.empty()) {
+        if (writableCount == 0) {
             if (native.createNativeLayer()) {
                 NativeCspLayerInfo cur{};
                 if (native.getCurrentLayer(cur) && !isPaperLayerName(cur.nameUtf8) &&
                     !isExcluded3DLayerName(cur.nameUtf8) &&
                     direct.isWritableRasterLayer(cur.ptr, cw, ch)) {
-                    writable.push_back(cur);
+                    importItems.push_back(cur);
+                    ++writableCount;
                 }
             }
         }
-        if (writable.empty()) return;
+        if (writableCount == 0) return;
 
         // Sparse 64x64 tile storage allocates 0 bytes for blank tiles across Server & Clients,
         // so ALL existing folders and writable raster layers are imported cleanly 1:1 with ZERO flattening!
         writeUiLog("importExisting: total=" + std::to_string(allLayers.size()) +
-                   " writable=" + std::to_string(writable.size()) + " (sparse native full-tree import)");
+                   " writable=" + std::to_string(writableCount) + " (sparse native full-tree import)");
 
-        std::vector<NativeCspLayerInfo> importItems;
-        for (const auto& l : allLayers) {
-            if (isPaperLayerName(l.nameUtf8) || isExcluded3DLayerName(l.nameUtf8)) continue;
-            if (l.isGroup || direct.isWritableRasterLayer(l.ptr, cw, ch)) {
-                importItems.push_back(l);
-            }
-        }
         const bool singleBlankDefault = (importItems.size() == 1 && !importItems[0].isGroup &&
                                          isDefaultCspLayerName(importItems[0].nameUtf8));
         for (const auto& l : importItems) {
@@ -187,7 +194,7 @@ void TeaDrawWindow::importExistingProjectLayersToRoom(uint16_t cw, uint16_t ch) 
                 } else {
                     pendingUserNativePtrs_.insert(l.ptr);
                     pendingUserNativeLayers_.push_back(PendingLocalNativeLayer{
-                        l.ptr, l.ptrRef, l.isGroup, 0, l.parentPtr, l.nameUtf8, l.treePath});
+                        l.ptr, l.ptrRef, l.isGroup, 0, l.parentPtr, l.nameUtf8, l.treePath, true});
                     if (!l.isGroup) {
                         pendingInitialPushPtrs_.insert(l.ptr);
                     }
@@ -237,13 +244,87 @@ void TeaDrawWindow::pumpNextInitialUpload() {
     uploadInitialNativeLayerPixels(nextRid, nextPtr, client_.canvasWidth(), client_.canvasHeight());
 }
 
+void TeaDrawWindow::requeueInitialUpload(uint64_t sessionGen, uint32_t roomLayerId, uintptr_t nativePtr) {
+    std::lock_guard<std::mutex> lk(sendQueueMutex_);
+    if (sessionGen != directSessionGen_.load(std::memory_order_acquire)) return;
+    initialUploadQueue_.push_back({roomLayerId, nativePtr});
+}
+
+void TeaDrawWindow::resumePendingInitialUploadsIfReady() {
+    if (!directRasterMode_ || !client_.isConnected()) return;
+    if (initialUploadInFlight_.load(std::memory_order_acquire)) return;
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
+    if (CspProcessBridge::instance().msSinceLastUndoKey() < 95ULL) return;
+    bool hasPending = false;
+    {
+        std::lock_guard<std::mutex> lk(sendQueueMutex_);
+        hasPending = !initialUploadQueue_.empty();
+    }
+    if (hasPending) {
+        uintptr_t expectedDoc = 0;
+        {
+            std::lock_guard<std::mutex> lk(directSyncMutex_);
+            expectedDoc = boundDocRootPtr_;
+        }
+        if (expectedDoc && CspNativeBridge::instance().getCurrentDocumentRootPtr() != expectedDoc) return;
+        pumpNextInitialUpload();
+    }
+}
+
 void TeaDrawWindow::uploadInitialNativeLayerPixels(uint32_t roomLayerId, uintptr_t nativePtr, uint16_t cw, uint16_t ch) {
-    CspProcessBridge::instance().runOnCspMainThread([this, roomLayerId, nativePtr, cw, ch]() {
+    const uint64_t sessionGen = directSessionGen_.load(std::memory_order_acquire);
+    uintptr_t expectedDoc = 0;
+    {
+        std::lock_guard<std::mutex> lk(directSyncMutex_);
+        expectedDoc = boundDocRootPtr_;
+    }
+
+    const bool posted = CspProcessBridge::instance().runOnCspMainThread([this, sessionGen, expectedDoc, roomLayerId, nativePtr, cw, ch]() {
+        auto finishAndAdvance = [&]() {
+            if (sessionGen == directSessionGen_.load(std::memory_order_acquire)) {
+                initialUploadInFlight_.store(false, std::memory_order_release);
+                pumpNextInitialUpload();
+            }
+        };
+        auto pauseAndRequeue = [&]() {
+            if (sessionGen != directSessionGen_.load(std::memory_order_acquire)) return;
+            {
+                std::lock_guard<std::mutex> lk(sendQueueMutex_);
+                initialUploadQueue_.push_front({roomLayerId, nativePtr});
+            }
+            initialUploadInFlight_.store(false, std::memory_order_release);
+        };
+
+        if (sessionGen != directSessionGen_.load(std::memory_order_acquire) ||
+            !directRasterMode_ || !client_.isConnected()) {
+            if (sessionGen == directSessionGen_.load(std::memory_order_acquire)) {
+                initialUploadInFlight_.store(false, std::memory_order_release);
+            }
+            return;
+        }
+        // Yield immediately if user is actively drawing, pressing Undo/Redo, or viewing another tab
+        if (auto reason = initialReadPauseReason(expectedDoc)) {
+            writeUiLog("uploadInitial pause: rid=" + std::to_string(roomLayerId) + " reason=" + reason);
+            pauseAndRequeue();
+            return;
+        }
+
+        uint64_t seqSnap = 0;
+        bool bound = false;
+        {
+            std::lock_guard<std::mutex> lk(directSyncMutex_);
+            auto it = roomToDirect_.find(roomLayerId);
+            bound = it != roomToDirect_.end() && it->second.nativePtr == nativePtr;
+            if (bound) seqSnap = it->second.writeSeq;
+        }
+        if (!bound) {
+            finishAndAdvance();
+            return;
+        }
         auto& direct = CspDirectRasterBridge::instance();
         int exL = 0, exT = 0, exR = 0, exB = 0;
         if (!direct.getNativeLayerExtentRect(nativePtr, cw, ch, exL, exT, exR, exB)) {
-            initialUploadInFlight_.store(false, std::memory_order_release);
-            pumpNextInitialUpload();
+            finishAndAdvance();
             return;
         }
         exL = std::clamp(exL, 0, static_cast<int>(cw));
@@ -252,8 +333,7 @@ void TeaDrawWindow::uploadInitialNativeLayerPixels(uint32_t roomLayerId, uintptr
         exB = std::clamp(exB, 0, static_cast<int>(ch));
         if (exR <= exL || exB <= exT) {
             // Empty layer -> 0ms, 0 bytes sent; move straight to next layer!
-            initialUploadInFlight_.store(false, std::memory_order_release);
-            pumpNextInitialUpload();
+            finishAndAdvance();
             return;
         }
 
@@ -261,18 +341,6 @@ void TeaDrawWindow::uploadInitialNativeLayerPixels(uint32_t roomLayerId, uintptr
         const int uT = (exT / kTileSize) * kTileSize;
         const int uR = std::min<int>(cw, ((exR + kTileSize - 1) / kTileSize) * kTileSize);
         const int uB = std::min<int>(ch, ((exB + kTileSize - 1) / kTileSize) * kTileSize);
-
-        uint64_t seqSnap = 0;
-        {
-            std::lock_guard<std::mutex> lk(directSyncMutex_);
-            auto it = roomToDirect_.find(roomLayerId);
-            if (it == roomToDirect_.end()) {
-                initialUploadInFlight_.store(false, std::memory_order_release);
-                pumpNextInitialUpload();
-                return;
-            }
-            seqSnap = it->second.writeSeq;
-        }
 
         auto payload = std::make_unique<DirectReadPayload>();
         payload->roomLayerId = roomLayerId;
@@ -283,36 +351,149 @@ void TeaDrawWindow::uploadInitialNativeLayerPixels(uint32_t roomLayerId, uintptr
         payload->uw = uR - uL; payload->uh = uB - uT;
         payload->exL = exL; payload->exT = exT;
         payload->exR = exR; payload->exB = exB;
-        payload->fromPoll    = false;
+        payload->source      = DirectReadPayload::Source::Initial;
+        payload->sessionGen  = sessionGen;
+        payload->layerPtr    = nativePtr;
 
         writeUiLog("uploadInitial start: rid=" + std::to_string(roomLayerId) +
                    " ext=(" + std::to_string(exL) + "," + std::to_string(exT) + "," +
                    std::to_string(exR) + "," + std::to_string(exB) + ") rect=" +
                    std::to_string(payload->uw) + "x" + std::to_string(payload->uh));
-        if (!direct.readNativeLayerRectRGBA(nativePtr, cw, ch, payload->ux, payload->uy,
-                                            payload->uw, payload->uh, payload->rectRGBA)) {
-            writeUiLog("uploadInitial readNativeLayerRectRGBA failed!");
-            initialUploadInFlight_.store(false, std::memory_order_release);
-            pumpNextInitialUpload();
+
+        const uint64_t totalPixels = static_cast<uint64_t>(payload->uw) * payload->uh;
+        if (totalPixels <= 1024ULL * 1024ULL) {
+            // Small layer (<= 1 MP): fast single-shot read with zero extra strip allocation
+            if (!direct.readNativeLayerRectRGBA(nativePtr, cw, ch, payload->ux, payload->uy,
+                                                payload->uw, payload->uh, payload->rectRGBA)) {
+                writeUiLog("uploadInitial readNativeLayerRectRGBA failed!");
+                finishAndAdvance();
+                return;
+            }
+            writeUiLog("uploadInitial readOk: rid=" + std::to_string(roomLayerId));
+            enqueueDirectReadPayload(std::move(payload));
             return;
         }
-        writeUiLog("uploadInitial readOk: rid=" + std::to_string(roomLayerId));
 
-        // Hand off diff + RLE + TCP sending to dedicated background thread (NEVER blocks CSP or UI thread!)
-        enqueueDirectReadPayload(std::move(payload));
+        const int stripH = initialStripHeight(payload->uw);
+        writeUiLog("uploadInitial sliced: rid=" + std::to_string(roomLayerId) +
+                   " rows=" + std::to_string(stripH));
+
+        auto job = std::make_shared<DirectReadSliceJob>();
+        job->sessionGen      = sessionGen;
+        job->layerPtr        = nativePtr;
+        job->expectedDocRoot = expectedDoc;
+        job->nextRowOff      = 0;
+        job->stripHeight     = stripH;
+        job->payload         = std::move(payload);
+
+        pumpInitialUploadSlice(std::move(job), false);
     });
+    if (!posted && sessionGen == directSessionGen_.load(std::memory_order_acquire)) {
+        requeueInitialUpload(sessionGen, roomLayerId, nativePtr);
+        initialUploadInFlight_.store(false, std::memory_order_release);
+    }
+}
+
+bool TeaDrawWindow::DirectReadSliceJob::readNextStrip() {
+    auto& p = *payload;
+    return appendRasterStrip(p.uw, p.uh, stripHeight, nextRowOff, p.rectRGBA,
+        [&](int row, int rows, std::vector<uint8_t>& strip) {
+            return CspDirectRasterBridge::instance().readNativeLayerRectRGBA(
+                layerPtr, p.canvasW, p.canvasH, p.ux, p.uy + row, p.uw, rows,
+                strip, currentExtentEmpty);
+        });
+}
+
+void TeaDrawWindow::pumpInitialUploadSlice(std::shared_ptr<DirectReadSliceJob> job, bool deferFirstSlice) {
+    if (!job || !job->payload) {
+        initialUploadInFlight_.store(false, std::memory_order_release);
+        return;
+    }
+
+    auto runSlice = [this, job]() {
+        const uint64_t curGen = directSessionGen_.load(std::memory_order_acquire);
+        if (job->sessionGen != curGen || !directRasterMode_ || !client_.isConnected()) {
+            if (job->sessionGen == curGen) {
+                initialUploadInFlight_.store(false, std::memory_order_release);
+            }
+            return;
+        }
+        auto finishAndAdvance = [&]() {
+            if (job->sessionGen == directSessionGen_.load(std::memory_order_acquire)) {
+                initialUploadInFlight_.store(false, std::memory_order_release);
+                pumpNextInitialUpload();
+            }
+        };
+        auto pauseAndRequeue = [&]() {
+            if (job->sessionGen != directSessionGen_.load(std::memory_order_acquire)) return;
+            {
+                std::lock_guard<std::mutex> lk(sendQueueMutex_);
+                initialUploadQueue_.push_front({job->payload->roomLayerId, job->layerPtr});
+            }
+            initialUploadInFlight_.store(false, std::memory_order_release);
+        };
+
+        // Yield immediately on pen-down, Undo/Redo, or tab switch; requeue so re-read is clean & tear-free!
+        if (auto reason = initialReadPauseReason(job->expectedDocRoot)) {
+            writeUiLog("uploadInitial pause: rid=" + std::to_string(job->payload->roomLayerId) +
+                       " row=" + std::to_string(job->nextRowOff) + " reason=" + reason);
+            pauseAndRequeue();
+            return;
+        }
+        auto& p = *job->payload;
+        bool bound = false;
+        bool unchanged = false;
+        {
+            std::lock_guard<std::mutex> lk(directSyncMutex_);
+            auto it = roomToDirect_.find(p.roomLayerId);
+            bound = it != roomToDirect_.end() && it->second.nativePtr == job->layerPtr;
+            unchanged = bound && it->second.writeSeq == p.writeSeq;
+        }
+        if (!unchanged) {
+            if (bound) pauseAndRequeue();
+            else finishAndAdvance();
+            return;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        if (!job->readNextStrip()) {
+            writeUiLog("uploadInitial readNativeLayerRectRGBA(slice) failed!");
+            finishAndAdvance();
+            return;
+        }
+
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        job->maxStripMs = std::max<uint64_t>(job->maxStripMs,
+            std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+        if (job->nextRowOff >= p.uh) {
+            writeUiLog("uploadInitial readOk: rid=" + std::to_string(p.roomLayerId) +
+                       " maxStripMs=" + std::to_string(job->maxStripMs));
+            enqueueDirectReadPayload(std::move(job->payload));
+            return;
+        }
+        // Yield back to CSP's message loop and continue on the next turn!
+        pumpInitialUploadSlice(job, true);
+    };
+
+    if (job->nextRowOff == 0 && !deferFirstSlice) {
+        runSlice();
+    } else if (!CspProcessBridge::instance().runOnCspMainThread(std::move(runSlice))) {
+        if (job->sessionGen == directSessionGen_.load(std::memory_order_acquire)) {
+            requeueInitialUpload(job->sessionGen, job->payload->roomLayerId, job->layerPtr);
+            initialUploadInFlight_.store(false, std::memory_order_release);
+        }
+    }
 }
 
 void TeaDrawWindow::enqueueDirectReadPayload(std::unique_ptr<DirectReadPayload> payload) {
     if (!payload) return;
     {
         std::lock_guard<std::mutex> lk(sendQueueMutex_);
-        if (payload->fromPoll) {
+        if (payload->source != DirectReadPayload::Source::Initial) {
             // Live user stroke: jump ahead of any queued background initial-layer uploads for OTHER layers!
             const uint32_t targetRid = payload->roomLayerId;
             auto insertPos = sendQueue_.end();
             for (auto it = sendQueue_.begin(); it != sendQueue_.end(); ++it) {
-                if (*it && !(*it)->fromPoll && (*it)->roomLayerId != targetRid) {
+                if (*it && (*it)->source == DirectReadPayload::Source::Initial && (*it)->roomLayerId != targetRid) {
                     insertPos = it;
                     break;
                 }
@@ -338,9 +519,18 @@ void TeaDrawWindow::directSendWorkerLoop() {
             sendQueue_.pop_front();
         }
         if (item) {
-            const bool wasInitial = !item->fromPoll;
+            const bool wasInitial = item->source == DirectReadPayload::Source::Initial;
+            const auto gen = item->sessionGen;
+            if (gen != directSessionGen_.load(std::memory_order_acquire)) continue;
+            const auto rid = item->roomLayerId;
+            const auto started = GetTickCount64();
             handleDirectReadResult(item.release());
-            if (wasInitial) {
+            const auto elapsed = GetTickCount64() - started;
+            if (elapsed >= 100) {
+                writeUiLog("sendWorker slow: rid=" + std::to_string(rid) +
+                           " initial=" + std::to_string(wasInitial) + " ms=" + std::to_string(elapsed));
+            }
+            if (wasInitial && gen == directSessionGen_.load(std::memory_order_acquire)) {
                 initialUploadInFlight_.store(false, std::memory_order_release);
                 pumpNextInitialUpload();
             }
@@ -1118,6 +1308,7 @@ void TeaDrawWindow::syncDirectNativeLayers() {
             bool needNativeRename = false;
             bool needInitialUpload = false;
             bool matchedUserLocal = false;
+            bool checkNativeOrder = true;
             bool needParentBackfill = false;
             LayerMeta parentBackfillMeta;
             {
@@ -1144,6 +1335,9 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                     if (matchIt != pendingUserNativeLayers_.end()) {
                         PendingLocalNativeLayer entry = *matchIt;
                         pendingUserNativeLayers_.erase(matchIt);
+                        // An import already follows native tree order. Compare the whole
+                        // tree once the batch binds, preserving checks for interactive edits.
+                        checkNativeOrder = !entry.fromProjectImport || pendingUserNativeLayers_.empty();
                         pendingUserNativePtrs_.erase(entry.ptr);
                         uPtr  = entry.ptr;
                         uCtrl = entry.ptrRef;
@@ -1201,23 +1395,30 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                         }
                     }
                 }
+                if (needInitialUpload) {
+                    {
+                        std::lock_guard<std::mutex> lk(sendQueueMutex_);
+                        initialUploadQueue_.push_back({rl.layerId, uPtr});
+                    }
+                    pumpNextInitialUpload();
+                }
+                if (!checkNativeOrder && !needNativeRename) continue;
                 const uint64_t localBindSessionGen = directSessionGen_.load(std::memory_order_acquire);
                 // Only rename when CSP gave it a generic default name ("图层 N"); never touch custom names!
                 CspProcessBridge::instance().runOnCspMainThread([this, localBindSessionGen, uPtr, uCtrl, uTargetName,
-                                                                 needNativeRename, boundDocSnapForSync]() {
+                                                                 needNativeRename, checkNativeOrder, boundDocSnapForSync]() {
                     if (localBindSessionGen != directSessionGen_.load(std::memory_order_acquire) ||
                         !directRasterMode_ || !client_.isConnected()) {
+                        return;
+                    }
+                    auto& native = CspNativeBridge::instance();
+                    if (boundDocSnapForSync != 0 && native.getCurrentDocumentRootPtr() != boundDocSnapForSync) {
                         return;
                     }
                     if (needNativeRename) {
                         CspDirectRasterBridge::instance().setNativeLayerNameOnMainThread(uPtr, uCtrl, utf8ToWide(uTargetName));
                     }
-                    // Preserve the creator's exact native CSP position (e.g., if created between existing layers)
-                    // rather than yanking it to the top of the stack!
-                    auto& native = CspNativeBridge::instance();
-                    if (boundDocSnapForSync != 0 && native.getCurrentDocumentRootPtr() != boundDocSnapForSync) {
-                        return;
-                    }
+                    if (!checkNativeOrder) return;
                     auto allNow = native.listAllLayersRecursive();
                     auto curRoomLayers = client_.getLayerList();
                     std::vector<uint32_t> cspBoundOrder;
@@ -1249,13 +1450,6 @@ void TeaDrawWindow::syncDirectNativeLayers() {
                         }
                     }
                 });
-                if (needInitialUpload) {
-                    {
-                        std::lock_guard<std::mutex> lk(sendQueueMutex_);
-                        initialUploadQueue_.push_back({rl.layerId, uPtr});
-                    }
-                    pumpNextInitialUpload();
-                }
                 continue;
             }
         }
@@ -2720,7 +2914,8 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
             payload->uw = uR - uL; payload->uh = uB - uT;
             payload->exL = exL; payload->exT = exT;
             payload->exR = exR; payload->exB = exB;
-            payload->fromPoll          = false; // Only the very last job in the sweep releases directPollInFlight_!
+            payload->sessionGen        = sessionGen;
+            payload->layerPtr          = tgt.ptr;
             payload->isFastBbox        = useFast;
             payload->undoProtectActive = undoProtNow;
 
@@ -2742,7 +2937,7 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
             directPollInFlight_.store(false, std::memory_order_release);
             return;
         }
-        jobs.back()->payload->fromPoll = true;
+        jobs.back()->payload->source = DirectReadPayload::Source::PollEnd;
 
         // Fast 1-shot immediate path for single normal stroke (<= 1 MP, 0 extra allocations)
         if (jobs.size() == 1) {
@@ -2761,7 +2956,6 @@ void TeaDrawWindow::pollActiveNativeLayerDirect(bool useFastStrokeBbox) {
 
         // Chain multi-layer / huge-rect slice jobs so every affected layer syncs seamlessly without stalling CSP!
         for (size_t i = 0; i < jobs.size(); ++i) {
-            jobs[i]->payload->rectRGBA.assign(static_cast<size_t>(jobs[i]->payload->uw) * jobs[i]->payload->uh * 4, 0);
             if (i + 1 < jobs.size()) {
                 jobs[i]->nextJob = jobs[i + 1];
             }
@@ -2796,7 +2990,7 @@ void TeaDrawWindow::pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job,
         }
 
         auto& native = CspNativeBridge::instance();
-        auto& direct = CspDirectRasterBridge::instance();
+
         if (job->expectedDocRoot != 0 && native.getCurrentDocumentRootPtr() != job->expectedDocRoot) {
             directPollInFlight_.store(false, std::memory_order_release);
             return;
@@ -2808,36 +3002,23 @@ void TeaDrawWindow::pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job,
                 directPollInFlight_.store(false, std::memory_order_release);
             }
         };
+        auto& p = *job->payload;
+        bool bound = false;
+        bool unchanged = false;
         {
             std::lock_guard<std::mutex> lk(directSyncMutex_);
-            auto it = roomToDirect_.find(job->payload->roomLayerId);
-            if (it == roomToDirect_.end() || it->second.nativePtr != job->layerPtr ||
-                it->second.writeSeq != job->payload->writeSeq) {
-                advanceOrFinish();
-                return;
-            }
+            auto it = roomToDirect_.find(p.roomLayerId);
+            bound = it != roomToDirect_.end() && it->second.nativePtr == job->layerPtr;
+            unchanged = bound && it->second.writeSeq == p.writeSeq;
         }
-
-        auto& p = *job->payload;
-        const int remH = p.uh - job->nextRowOff;
-        if (remH <= 0) {
-            auto next = std::move(job->nextJob);
-            enqueueDirectReadPayload(std::move(job->payload));
-            if (next) pumpDirectReadSlice(std::move(next), true);
-            return;
-        }
-        const int sliceH = std::min(job->stripHeight, remH);
-        std::vector<uint8_t> stripBuf;
-        if (!direct.readNativeLayerRectRGBA(job->layerPtr, p.canvasW, p.canvasH,
-                                            p.ux, p.uy + job->nextRowOff, p.uw, sliceH,
-                                            stripBuf, job->currentExtentEmpty)) {
+        if (!unchanged) {
             advanceOrFinish();
             return;
         }
-        std::memcpy(p.rectRGBA.data() + static_cast<size_t>(job->nextRowOff) * p.uw * 4,
-                    stripBuf.data(),
-                    static_cast<size_t>(p.uw) * sliceH * 4);
-        job->nextRowOff += sliceH;
+        if (!job->readNextStrip()) {
+            advanceOrFinish();
+            return;
+        }
 
         if (job->nextRowOff >= p.uh) {
             auto next = std::move(job->nextJob);
@@ -2860,7 +3041,7 @@ void TeaDrawWindow::pumpDirectReadSlice(std::shared_ptr<DirectReadSliceJob> job,
 
 void TeaDrawWindow::handleDirectReadResult(DirectReadPayload* payload) {
     std::unique_ptr<DirectReadPayload> guard(payload);
-    const bool releasePoll = (payload && payload->fromPoll);
+    const bool releasePoll = payload && payload->source == DirectReadPayload::Source::PollEnd;
     if (!payload || !directRasterMode_ || !client_.isConnected()) {
         if (releasePoll) directPollInFlight_.store(false, std::memory_order_release);
         return;
@@ -2873,10 +3054,14 @@ void TeaDrawWindow::handleDirectReadResult(DirectReadPayload* payload) {
     const uint16_t cw = payload->canvasW;
     const uint16_t ch = payload->canvasH;
     {
-        std::lock_guard<std::mutex> lk(directSyncMutex_);
+        std::unique_lock<std::mutex> lk(directSyncMutex_);
         auto it = roomToDirect_.find(payload->roomLayerId);
-        if (it == roomToDirect_.end() || it->second.writeSeq != payload->writeSeq) {
-            // A remote write landed on this exact layer mid-read; skip this tick to avoid stale echo!
+        if (payload->sessionGen != directSessionGen_.load(std::memory_order_acquire)) return;
+        const bool bound = it != roomToDirect_.end() && it->second.nativePtr == payload->layerPtr;
+        if (!bound || it->second.writeSeq != payload->writeSeq) {
+            lk.unlock();
+            if (bound && payload->source == DirectReadPayload::Source::Initial)
+                requeueInitialUpload(sessionGen, payload->roomLayerId, payload->layerPtr);
             if (releasePoll) directPollInFlight_.store(false, std::memory_order_release);
             return;
         }
@@ -2913,6 +3098,7 @@ void TeaDrawWindow::handleDirectReadResult(DirectReadPayload* payload) {
             restorePtr  = b.nativePtr;
             restoreCtrl = b.nativeCtrl;
             ++b.writeSeq; // Prevent concurrent polls from echoing the in-flight undo restoration!
+            payload->writeSeq = b.writeSeq;
             for (const auto& rr : restoreRects) {
                 if (b.prevExtR <= b.prevExtL) {
                     b.prevExtL = rr.x; b.prevExtT = rr.y;
@@ -3035,14 +3221,15 @@ void TeaDrawWindow::handleDirectReadResult(DirectReadPayload* payload) {
             }
         }
 
+        const bool useLowPriority = payload->source == DirectReadPayload::Source::Initial;
         const bool abortOnNewUndo = (!payload->undoProtectActive && rawTiles.size() >= 64);
-        const bool useLowPriority = !payload->fromPoll;
         std::vector<size_t> unsentRawIdx;
         if (useMacro && !macroTiles.empty()) {
             std::vector<uint8_t> macroBuf;
             bool aborted = false;
             for (size_t mi = 0; mi < macroTiles.size(); ++mi) {
                 const auto& mt = macroTiles[mi];
+                if (sessionGen != directSessionGen_.load(std::memory_order_acquire)) return;
                 if (!aborted && (!client_.isConnected() || sendWorkerStop_.load() ||
                                  (abortOnNewUndo && CspProcessBridge::instance().msSinceLastUndoKey() < 500ULL))) {
                     aborted = true;
@@ -3073,6 +3260,7 @@ void TeaDrawWindow::handleDirectReadResult(DirectReadPayload* payload) {
         } else {
             size_t failedFromIdx = rawTiles.size();
             for (size_t i = 0; i < rawTiles.size(); ++i) {
+                if (sessionGen != directSessionGen_.load(std::memory_order_acquire)) return;
                 if (!client_.isConnected() || sendWorkerStop_.load() ||
                     (abortOnNewUndo && CspProcessBridge::instance().msSinceLastUndoKey() < 500ULL)) {
                     failedFromIdx = i;
@@ -3098,11 +3286,14 @@ void TeaDrawWindow::handleDirectReadResult(DirectReadPayload* payload) {
             }
         }
         if (!unsentRawIdx.empty() && client_.isConnected() && !sendWorkerStop_.load()) {
+            // Poll sweeps cover selected layers only. Retry interrupted imports explicitly.
+            if (useLowPriority) requeueInitialUpload(sessionGen, payload->roomLayerId, payload->layerPtr);
             // Roll back unsent tiles in lastSyncedTiles & expand prevExt so the next sweep re-diffs & sends them!
             std::lock_guard<std::mutex> lk(directSyncMutex_);
             if (sessionGen == directSessionGen_.load(std::memory_order_acquire)) {
                 auto it = roomToDirect_.find(payload->roomLayerId);
-                if (it != roomToDirect_.end()) {
+                if (it != roomToDirect_.end() && it->second.nativePtr == payload->layerPtr &&
+                    it->second.writeSeq == payload->writeSeq) {
                     auto& b = it->second;
                     for (size_t i : unsentRawIdx) {
                         const auto& rt = rawTiles[i];

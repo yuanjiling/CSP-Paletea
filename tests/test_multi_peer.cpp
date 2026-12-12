@@ -8,6 +8,7 @@
 #include "csp_paletea/multi_room_server.h"
 #include "csp_paletea/net_utils.h"
 #include "csp_paletea/room_client.h"
+#include "csp_paletea/raster_strip.h"
 #include "csp_paletea/room_server.h"
 #include "csp_paletea/shared_layer_undo_guard.h"
 
@@ -1181,9 +1182,16 @@ int main() {
                    lateJoiner.canvasStateHash() == bigSrv.authoritativeStateHash();
         }, 15000), "LateJoiner received >34.8 MiB textured 2480x3508 chunked snapshot byte-for-byte without 32 MiB disconnect!");
 
-        lateJoiner.disconnect();
+        const auto snapshotHash = lateJoiner.canvasStateHash();
+        CanvasEngine retiredClient, retiredServer;
+        lateJoiner.disconnect(&retiredClient);
         painter.disconnect();
-        bigSrv.stop();
+        bigSrv.stop(&retiredServer);
+        EXPECT(retiredClient.computeStateHash() == snapshotHash && lateJoiner.getLayerList().empty(),
+               "Disconnected client hands off its entire snapshot for cleanup");
+        EXPECT(retiredServer.computeStateHash() == snapshotHash &&
+               bigSrv.authoritativeStateHash() == CanvasEngine().computeStateHash(),
+               "Stopped local server releases its snapshot before the next room");
     }
 
     // 27. Verify Slow / Stalled Peer Isolation (non-reading peer NEVER blocks active peers!)
@@ -3023,6 +3031,317 @@ int main() {
         hostCli.disconnect();
         EXPECT(hostCli.pingMs() == -1, "pingMs resets cleanly to -1 after disconnect");
         fsrv.stop();
+    }
+
+    // 51. Verify CspDirectRasterBridge offscreen probe passes offCtrl=0 (pure read-only, zero refcount mutation!)
+    //     and never latches a 1-channel / non-RGB secondary offscreen at +0xA8 over the real +0x88 RGB raster offscreen!
+    {
+        struct ProbeOffscreen {
+            int w = 512;
+            int h = 512;
+            bool isRgb = true;
+        };
+        struct alignas(8) ProbeLayer {
+            uint8_t pad[0x200]{};
+        };
+        struct ProbeWrapper {
+            uint64_t q[24];
+        };
+        static std::atomic<int> sNonZeroCtrlSeen{0};
+        sNonZeroCtrlSeen.store(0);
+        struct ProbeTriglav {
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getWidth(TriglavPlugInInt* out, TriglavPlugInOffscreenObject obj) {
+                auto* w = reinterpret_cast<const ProbeWrapper*>(obj);
+                if (w->q[3] != 0) sNonZeroCtrlSeen.fetch_add(1);
+                auto* off = reinterpret_cast<const ProbeOffscreen*>(w->q[2]);
+                *out = off->w;
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getHeight(TriglavPlugInInt* out, TriglavPlugInOffscreenObject obj) {
+                auto* w = reinterpret_cast<const ProbeWrapper*>(obj);
+                if (w->q[3] != 0) sNonZeroCtrlSeen.fetch_add(1);
+                auto* off = reinterpret_cast<const ProbeOffscreen*>(w->q[2]);
+                *out = off->h;
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getRgbIdx(TriglavPlugInInt* r, TriglavPlugInInt* g, TriglavPlugInInt* b,
+                                                                 TriglavPlugInOffscreenObject obj) {
+                auto* w = reinterpret_cast<const ProbeWrapper*>(obj);
+                if (w->q[3] != 0) sNonZeroCtrlSeen.fetch_add(1);
+                auto* off = reinterpret_cast<const ProbeOffscreen*>(w->q[2]);
+                if (!off->isRgb) return kTriglavPlugInCallResultFailed;
+                *r = 2; *g = 1; *b = 0;
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API dummyBitmap(TriglavPlugInBitmapObject, const TriglavPlugInPoint*,
+                                                                   TriglavPlugInOffscreenObject, const TriglavPlugInPoint*,
+                                                                   TriglavPlugInInt, TriglavPlugInInt, TriglavPlugInInt) {
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API dummySetBitmap(TriglavPlugInOffscreenObject, const TriglavPlugInPoint*,
+                                                                      TriglavPlugInBitmapObject, const TriglavPlugInPoint*,
+                                                                      TriglavPlugInInt, TriglavPlugInInt, TriglavPlugInInt) {
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API createBmp(TriglavPlugInBitmapObject*, TriglavPlugInInt, TriglavPlugInInt,
+                                                                 TriglavPlugInInt, TriglavPlugInInt) {
+                return kTriglavPlugInCallResultFailed;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API releaseBmp(TriglavPlugInBitmapObject) { return kTriglavPlugInCallResultSuccess; }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getAddr(TriglavPlugInPtr*, TriglavPlugInBitmapObject, const TriglavPlugInPoint*) {
+                return kTriglavPlugInCallResultFailed;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getRowBytes(TriglavPlugInInt*, TriglavPlugInBitmapObject) {
+                return kTriglavPlugInCallResultFailed;
+            }
+        };
+
+        TriglavPlugInOffscreenService offSvc{};
+        offSvc.getWidthProc           = &ProbeTriglav::getWidth;
+        offSvc.getHeightProc          = &ProbeTriglav::getHeight;
+        offSvc.getRGBChannelIndexProc = &ProbeTriglav::getRgbIdx;
+        offSvc.getBitmapProc          = &ProbeTriglav::dummyBitmap;
+        offSvc.setBitmapProc          = &ProbeTriglav::dummySetBitmap;
+
+        TriglavPlugInBitmapService bmpSvc{};
+        bmpSvc.createProc      = &ProbeTriglav::createBmp;
+        bmpSvc.releaseProc     = &ProbeTriglav::releaseBmp;
+        bmpSvc.getAddressProc  = &ProbeTriglav::getAddr;
+        bmpSvc.getRowBytesProc = &ProbeTriglav::getRowBytes;
+
+        auto& direct = CspDirectRasterBridge::instance();
+        direct.initServices(&offSvc, &bmpSvc);
+        direct.setWrapperVtableForTest(0x12345678ULL);
+        direct.setCspPtrsReadyForTest(true);
+        direct.setLayerOffscreenOffsetForTest(-1); // Force fresh offset learning
+
+        auto nonRgbMask = std::make_unique<ProbeOffscreen>(ProbeOffscreen{512, 512, false});
+        auto rgbRaster  = std::make_unique<ProbeOffscreen>(ProbeOffscreen{512, 512, true});
+        auto dummyCtrl1 = std::make_unique<uint64_t>(0); // Deliberately 0 so any lock inc/dec would have been fatal in CSP!
+        auto dummyCtrl2 = std::make_unique<uint64_t>(1);
+
+        // Layer 1: non-raster layer with NULL at +0x88 and a 512x512 non-RGB mask/subobject at +0xA8
+        auto layerNonRaster = std::make_unique<ProbeLayer>();
+        *reinterpret_cast<uintptr_t*>(layerNonRaster->pad + 0xA8) = reinterpret_cast<uintptr_t>(nonRgbMask.get());
+        *reinterpret_cast<uintptr_t*>(layerNonRaster->pad + 0xB0) = reinterpret_cast<uintptr_t>(dummyCtrl1.get());
+
+        // Layer 2: real RGB raster layer at +0x88
+        auto layerRaster = std::make_unique<ProbeLayer>();
+        *reinterpret_cast<uintptr_t*>(layerRaster->pad + 0x88) = reinterpret_cast<uintptr_t>(rgbRaster.get());
+        *reinterpret_cast<uintptr_t*>(layerRaster->pad + 0x90) = reinterpret_cast<uintptr_t>(dummyCtrl2.get());
+
+        EXPECT(!direct.isWritableRasterLayer(reinterpret_cast<uintptr_t>(layerNonRaster.get()), 512, 512),
+               "Non-raster layer with non-RGB +0xA8 offscreen is rejected and does NOT poison offset");
+        EXPECT(direct.isWritableRasterLayer(reinterpret_cast<uintptr_t>(layerRaster.get()), 512, 512),
+               "Subsequent real RGB raster layer at +0x88 is recognized cleanly");
+        EXPECT(sNonZeroCtrlSeen.load() == 0,
+               "All read-only offscreen probes passed offCtrl=0 (zero host refcount mutation)");
+        *reinterpret_cast<uintptr_t*>(layerRaster->pad + 0x88) = reinterpret_cast<uintptr_t>(nonRgbMask.get());
+        std::vector<uint8_t> pixels;
+        EXPECT(!direct.readNativeLayerRectRGBA(reinterpret_cast<uintptr_t>(layerRaster.get()),
+                                             512, 512, 0, 0, 1, 1, pixels),
+               "Cached raster offset must still reject a non-RGB object before bitmap access");
+        // Exercise the production control-block checks too. A synthetic wrapper
+        // address outside the executable skips those checks in the earlier mock.
+        struct ProbeCtrl { uintptr_t vtable; int32_t strong; int32_t weak; };
+        const auto imageBase = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+        direct.setWrapperVtableForTest(imageBase);
+        auto ctrl = std::make_unique<ProbeCtrl>(ProbeCtrl{imageBase, 0, 1});
+        *reinterpret_cast<uintptr_t*>(layerRaster->pad + 0x88) = reinterpret_cast<uintptr_t>(rgbRaster.get());
+        *reinterpret_cast<uintptr_t*>(layerRaster->pad + 0x90) = reinterpret_cast<uintptr_t>(ctrl.get());
+        EXPECT(!direct.isWritableRasterLayer(reinterpret_cast<uintptr_t>(layerRaster.get()), 512, 512),
+               "Expired raster control block is rejected");
+        ctrl->strong = 1;
+        EXPECT(direct.isWritableRasterLayer(reinterpret_cast<uintptr_t>(layerRaster.get()), 512, 512),
+               "Live raster control block passes cached surface checks");
+    }
+
+    {
+        auto checkStrips = [](int w, int h, int expectedCount) {
+            const int step = initialStripHeight(w);
+            const size_t stride = static_cast<size_t>(w) * 4;
+            std::vector<uint8_t> image;
+            int row = 0, count = 0;
+            while (row < h) {
+                if (!appendRasterStrip(w, h, step, row, image,
+                    [&](int y, int n, std::vector<uint8_t>& buf) {
+                        buf.resize(stride * n);
+                        for (int i = 0; i < n; ++i)
+                            std::fill_n(buf.data() + stride * i, stride, static_cast<uint8_t>((y + i) % 251));
+                        return true;
+                    })) return false;
+                ++count;
+            }
+            if (count != expectedCount || row != h || image.size() != stride * h) return false;
+            for (int y = 0; y < h; ++y) {
+                if (image[y * stride] != y % 251 || image[(y + 1) * stride - 1] != y % 251) return false;
+            }
+            return true;
+        };
+        EXPECT(checkStrips(3000, 3000, 6), "3000x3000 initial upload preserves row order and final strip");
+        EXPECT(checkStrips(7228, 5102, 20), "7228x5102 initial upload preserves row order and final strip");
+        int row = 0;
+        std::vector<uint8_t> image;
+        EXPECT(!appendRasterStrip(64, 64, 64, row, image,
+                   [](int, int, std::vector<uint8_t>&) { return true; }) && row == 0 && image.empty(),
+               "Truncated strip cannot advance initial upload");
+    }
+
+    // 52. Verify half-open TCP blackhole disconnect (both heartbeat timeout & sendLoop timeout) never leaves zombie state
+    {
+        struct BlackholeProxy {
+            SOCKET listenSock = INVALID_SOCKET;
+            SOCKET clientLeg  = INVALID_SOCKET;
+            SOCKET serverLeg  = INVALID_SOCKET;
+            uint16_t port = 0;
+            std::atomic<bool> stop{false};
+            std::atomic<bool> blackhole{false};
+            std::thread worker;
+
+            bool start(uint16_t targetPort) {
+                listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (listenSock == INVALID_SOCKET) return false;
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = 0;
+                if (bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) return false;
+                if (listen(listenSock, 4) != 0) return false;
+                int alen = sizeof(addr);
+                getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &alen);
+                port = ntohs(addr.sin_port);
+
+                worker = std::thread([this, targetPort]() {
+                    while (!stop.load()) {
+                        fd_set ls;
+                        FD_ZERO(&ls);
+                        FD_SET(listenSock, &ls);
+                        timeval ltv{0, 20000};
+                        if (select(0, &ls, nullptr, nullptr, &ltv) <= 0) continue;
+                        clientLeg = accept(listenSock, nullptr, nullptr);
+                        if (clientLeg != INVALID_SOCKET) break;
+                    }
+                    if (clientLeg == INVALID_SOCKET) return;
+                    serverLeg = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    sockaddr_in dst{};
+                    dst.sin_family = AF_INET;
+                    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    dst.sin_port = htons(targetPort);
+                    if (connect(serverLeg, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) != 0) return;
+
+                    u_long nb = 1;
+                    ioctlsocket(clientLeg, FIONBIO, &nb);
+                    ioctlsocket(serverLeg, FIONBIO, &nb);
+                    char buf[65536];
+                    while (!stop.load()) {
+                        if (blackhole.load()) {
+                            if (serverLeg != INVALID_SOCKET) {
+                                closesocket(serverLeg);
+                                serverLeg = INVALID_SOCKET;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                            continue;
+                        }
+                        fd_set rs;
+                        FD_ZERO(&rs);
+                        FD_SET(clientLeg, &rs);
+                        if (serverLeg != INVALID_SOCKET) FD_SET(serverLeg, &rs);
+                        timeval tv{0, 15000};
+                        if (select(0, &rs, nullptr, nullptr, &tv) <= 0) continue;
+                        if (FD_ISSET(clientLeg, &rs)) {
+                            int n = recv(clientLeg, buf, sizeof(buf), 0);
+                            if (n <= 0) break;
+                            if (serverLeg != INVALID_SOCKET) send(serverLeg, buf, n, 0);
+                        }
+                        if (serverLeg != INVALID_SOCKET && FD_ISSET(serverLeg, &rs)) {
+                            int n = recv(serverLeg, buf, sizeof(buf), 0);
+                            if (n <= 0) break;
+                            send(clientLeg, buf, n, 0);
+                        }
+                    }
+                });
+                return true;
+            }
+            ~BlackholeProxy() {
+                stop.store(true);
+                if (listenSock != INVALID_SOCKET) closesocket(listenSock);
+                if (worker.joinable()) worker.join();
+                if (clientLeg != INVALID_SOCKET) closesocket(clientLeg);
+                if (serverLeg != INVALID_SOCKET) closesocket(serverLeg);
+            }
+        };
+
+        RoomServer bhSrv;
+        RoomConfig bhCfg;
+        bhCfg.roomName = "BlackholeTest";
+        bhCfg.port = 0;
+        bhCfg.canvasWidth = 256;
+        bhCfg.canvasHeight = 256;
+        std::string berr;
+        EXPECT(bhSrv.start(bhCfg, &berr), "Blackhole test server starts");
+
+        RoomClient bhHost;
+        EXPECT(bhHost.connectToRoom("127.0.0.1", bhSrv.boundPort(), "HostBH", "", &berr), "Blackhole host connects");
+
+        // 52a. Heartbeat timeout tears down idle half-open zombie socket
+        {
+            BlackholeProxy proxyA;
+            EXPECT(proxyA.start(bhSrv.boundPort()), "Blackhole proxy A starts");
+            std::atomic<int> discCountA{0};
+            RoomClient peerA;
+            peerA.setHeartbeatTimeoutMsForTest(350);
+            ClientCallbacks cbA;
+            cbA.onDisconnectedUnexpectedly = [&]() { discCountA.fetch_add(1); };
+            peerA.setCallbacks(cbA);
+            EXPECT(peerA.connectToRoom("127.0.0.1", proxyA.port, "PeerA", "", &berr), "PeerA connects via proxy");
+            EXPECT(waitUntil([&]() { return bhHost.getPeerList().size() == 2 && peerA.getPeerList().size() == 2; }),
+                   "Host and PeerA both see 2 peers before blackhole");
+            EXPECT(peerA.sendPing(), "PeerA sends initial Ping");
+            EXPECT(waitUntil([&]() { return peerA.pingMs() >= 1; }), "PeerA confirms server Pong support");
+
+            proxyA.blackhole.store(true);
+            EXPECT(waitUntil([&]() { return bhHost.getPeerList().size() == 1; }),
+                   "Host drops PeerA to 1 peer after server-leg blackhole");
+            EXPECT(peerA.sendPing(), "PeerA sends heartbeat Ping into blackhole");
+            EXPECT(waitUntil([&]() { return !peerA.isConnected() && discCountA.load() == 1; }, 3000),
+                   "PeerA heartbeat timeout tears down half-open socket & fires onDisconnectedUnexpectedly exactly once");
+            peerA.disconnect();
+            EXPECT(discCountA.load() == 1, "PeerA unexpected disconnect fired strictly once");
+        }
+
+        // 52b. sendLoop timeout tears down zombie socket even without Pong heartbeat
+        {
+            BlackholeProxy proxyB;
+            EXPECT(proxyB.start(bhSrv.boundPort()), "Blackhole proxy B starts");
+            std::atomic<int> discCountB{0};
+            RoomClient peerB;
+            peerB.setSendTimeoutMsForTest(300);
+            ClientCallbacks cbB;
+            cbB.onDisconnectedUnexpectedly = [&]() { discCountB.fetch_add(1); };
+            peerB.setCallbacks(cbB);
+            EXPECT(peerB.connectToRoom("127.0.0.1", proxyB.port, "PeerB", "", &berr), "PeerB connects via proxy");
+            EXPECT(waitUntil([&]() { return bhHost.getPeerList().size() == 2 && peerB.getPeerList().size() == 2; }),
+                   "Host and PeerB both see 2 peers before blackhole");
+
+            proxyB.blackhole.store(true);
+            EXPECT(waitUntil([&]() { return bhHost.getPeerList().size() == 1; }),
+                   "Host drops PeerB to 1 peer after server-leg blackhole");
+
+            auto bLayers = peerB.getLayerList();
+            TilePatchCmd bigPatch;
+            bigPatch.layerId = bLayers.empty() ? 1u : bLayers.back().layerId;
+            bigPatch.x = 0; bigPatch.y = 0; bigPatch.w = 256; bigPatch.h = 256;
+            bigPatch.rleRGBA.assign(200000, 0x5A);
+            for (int i = 0; i < 40; ++i) peerB.sendTilePatch(bigPatch);
+
+            EXPECT(waitUntil([&]() { return !peerB.isConnected() && discCountB.load() == 1; }, 3000),
+                   "PeerB sendLoop timeout immediately marks disconnected & fires onDisconnectedUnexpectedly (zero zombie)");
+            peerB.disconnect();
+            EXPECT(discCountB.load() == 1, "PeerB unexpected disconnect fired strictly once");
+        }
+
+        bhHost.disconnect();
+        bhSrv.stop();
     }
 
     std::cout << "=== ALL TESTS PASSED! ===\n";

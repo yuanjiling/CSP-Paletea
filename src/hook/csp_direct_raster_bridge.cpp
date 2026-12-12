@@ -71,11 +71,12 @@ ExtentReadStatus safeReadExtentRect(const TriglavPlugInOffscreenService& svc, Tr
 bool safeGetRgbIndices(const TriglavPlugInOffscreenService& svc, TriglavPlugInOffscreenObject wrap,
                        TriglavPlugInInt& rIdx, TriglavPlugInInt& gIdx, TriglavPlugInInt& bIdx) {
     rIdx = 2; gIdx = 1; bIdx = 0;
-    if (!svc.getRGBChannelIndexProc) return true;
+    if (!svc.getRGBChannelIndexProc) return false;
     __try {
         TriglavPlugInInt r = 2, g = 1, b = 0;
         if (svc.getRGBChannelIndexProc(&r, &g, &b, wrap) == kTriglavPlugInCallResultSuccess &&
-            r >= 0 && r <= 3 && g >= 0 && g <= 3 && b >= 0 && b <= 3) {
+            r >= 0 && r <= 3 && g >= 0 && g <= 3 && b >= 0 && b <= 3 &&
+            r != g && r != b && g != b) {
             rIdx = r; gIdx = g; bIdx = b;
             return true;
         }
@@ -157,6 +158,36 @@ int DetourSubmitUndoUnified(void* controller, CspDirectRasterBridge::SharedInfo*
     }
     if (cbCopy) cbCopy();
     return rc;
+}
+
+bool isInHostImage(uintptr_t addr) {
+    static const std::pair<uintptr_t, uintptr_t> kHostRange = []() -> std::pair<uintptr_t, uintptr_t> {
+        HMODULE mod = GetModuleHandleW(nullptr);
+        if (!mod) return {0, 0};
+        const auto base = reinterpret_cast<uintptr_t>(mod);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return {0, 0};
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return {0, 0};
+        return {base, base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage)};
+    }();
+    return kHostRange.second > kHostRange.first && addr >= kHostRange.first && addr < kHostRange.second;
+}
+
+bool isPlausibleOffscreenSharedPtr(uintptr_t obj, uintptr_t ctrl, bool requireHostVtable) {
+    if (obj <= 0x10000000ULL || ctrl <= 0x10000000ULL || (obj & 7ULL) || (ctrl & 7ULL)) return false;
+    if (!requireHostVtable) return true;
+    if (!CspNativeBridge::isPtrValid(obj, 0x70) || !CspNativeBridge::isPtrValid(ctrl, 16)) return false;
+    __try {
+        const uintptr_t ctrlVt = *reinterpret_cast<const uintptr_t*>(ctrl);
+        const int32_t strong   = *reinterpret_cast<const int32_t*>(ctrl + 8);
+        const int32_t weak     = *reinterpret_cast<const int32_t*>(ctrl + 12);
+        return strong >= 1 && strong <= 1000000 &&
+               weak >= 1 && weak <= 1000000 &&
+               isInHostImage(ctrlVt);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 bool safeCheckWrapperDims(const TriglavPlugInOffscreenService& svc, TriglavPlugInOffscreenObject wrap, int expectedW, int expectedH) {
@@ -375,37 +406,49 @@ bool CspDirectRasterBridge::resolveLayerOffscreen(uintptr_t layerObj, uint16_t c
     if (!isReady() || layerObj <= 0x10000000ULL || canvasW == 0 || canvasH == 0) return false;
     if (!assumeAliveOnMainThread && !CspNativeBridge::instance().isNativeLayerAlive(layerObj, 0)) return false;
 
+    const bool requireHostCtrl = isInHostImage(wrapperVtable_.load(std::memory_order_relaxed));
+
+    // Keep the candidate's control block out of the wrapper until the surface is validated.
+    auto probeCandidate = [&](int candOff, uintptr_t& pOut, uintptr_t& cOut) -> bool {
+        uintptr_t p = 0, c = 0;
+        if (!safeReadPair(layerObj + candOff, p, c)) return false;
+        if (!isPlausibleOffscreenSharedPtr(p, c, requireHostCtrl)) return false;
+        TriglavOffscreenWrapper probeWrap{};
+        buildWrapper(probeWrap, p, 0 /* pure read-only probe */, false);
+        auto wrapObj = reinterpret_cast<TriglavPlugInOffscreenObject>(&probeWrap);
+        if (!safeCheckWrapperDims(offSvc_, wrapObj, canvasW, canvasH)) return false;
+        TriglavPlugInInt r = 2, g = 1, b = 0;
+        if (!safeGetRgbIndices(offSvc_, wrapObj, r, g, b)) return false;
+        pOut = p;
+        cOut = c;
+        return true;
+    };
+
     int off = layerOffscreenOffset_.load(std::memory_order_relaxed);
     if (off >= 0) {
-        uintptr_t p = 0, c = 0;
-        if (safeReadPair(layerObj + off, p, c) && p > 0x10000000ULL && c > 0x10000000ULL) {
-            TriglavOffscreenWrapper wrap{};
-            buildWrapper(wrap, p, c, false);
-            if (safeCheckWrapperDims(offSvc_, reinterpret_cast<TriglavPlugInOffscreenObject>(&wrap), canvasW, canvasH)) {
-                outOffPtr  = p;
-                outOffCtrl = c;
-                return true;
-            }
-        }
-        return false;
+        return probeCandidate(off, outOffPtr, outOffCtrl);
     }
 
-    // Dynamically learn Layer -> (Offscreen*, SharedCtrl*) offset (e.g. +0x88 on CSP 5.0.0)
-    for (int candOff = 0x10; candOff < 0x180; candOff += 8) {
+    // Prefer the observed primary raster slot before scanning other layouts.
+    auto tryLearnAt = [&](int candOff) -> bool {
         uintptr_t p = 0, c = 0;
-        if (!safeReadPair(layerObj + candOff, p, c)) continue;
-        if (p <= 0x10000000ULL || c <= 0x10000000ULL || (p & 7ULL) || (c & 7ULL)) continue;
-        TriglavOffscreenWrapper wrap{};
-        buildWrapper(wrap, p, c, false);
-        if (safeCheckWrapperDims(offSvc_, reinterpret_cast<TriglavPlugInOffscreenObject>(&wrap), canvasW, canvasH)) {
-            layerOffscreenOffset_.store(candOff, std::memory_order_relaxed);
-            outOffPtr  = p;
-            outOffCtrl = c;
-            std::ostringstream oss;
-            oss << "Learned native RasterLayer->Offscreen offset: +0x" << std::hex << candOff;
-            writeDirectLog(oss.str());
-            return true;
-        }
+        if (!probeCandidate(candOff, p, c)) return false;
+        layerOffscreenOffset_.store(candOff, std::memory_order_relaxed);
+        outOffPtr  = p;
+        outOffCtrl = c;
+        std::ostringstream oss;
+        oss << "Learned native RasterLayer->Offscreen offset: +0x" << std::hex << candOff;
+        writeDirectLog(oss.str());
+        return true;
+    };
+
+    if (tryLearnAt(0x88)) return true;
+    // UDM 4.0.5 crash reports include an unverified +0xA8 match. Avoid learning
+    // a document-wide offset from a secondary surface on this version.
+    if (CspNativeBridge::instance().isUdm405()) return false;
+    for (int candOff = 0x10; candOff < 0x180; candOff += 8) {
+        if (candOff == 0x88) continue;
+        if (tryLearnAt(candOff)) return true;
     }
     return false;
 }
@@ -415,15 +458,16 @@ bool CspDirectRasterBridge::resolveLayerMaskOffscreen(uintptr_t layerObj, uint16
     if (!isReady() || layerObj <= 0x10000000ULL || canvasW == 0 || canvasH == 0) return false;
     const int mainOff = layerOffscreenOffset_.load(std::memory_order_relaxed);
     const int cachedMaskOff = layerMaskOffset_.load(std::memory_order_relaxed);
+    const bool requireHostCtrl = isInHostImage(wrapperVtable_.load(std::memory_order_relaxed));
 
     auto checkCand = [&](int off) -> bool {
         if (off == mainOff) return false;
         uintptr_t p = 0, c = 0;
         if (!safeReadPair(layerObj + off, p, c)) return false;
-        if (p <= 0x10000000ULL || c <= 0x10000000ULL || (p & 7ULL) || (c & 7ULL) || p == mainOffPtr) return false;
-        TriglavOffscreenWrapper wrap{};
-        buildWrapper(wrap, p, c, false);
-        auto wrapObj = reinterpret_cast<TriglavPlugInOffscreenObject>(&wrap);
+        if (p == mainOffPtr || !isPlausibleOffscreenSharedPtr(p, c, requireHostCtrl)) return false;
+        TriglavOffscreenWrapper probeWrap{};
+        buildWrapper(probeWrap, p, 0 /* pure read-only probe */, false);
+        auto wrapObj = reinterpret_cast<TriglavPlugInOffscreenObject>(&probeWrap);
         if (!safeCheckWrapperDims(offSvc_, wrapObj, canvasW, canvasH)) return false;
         outMaskPtr  = p;
         outMaskCtrl = c;
@@ -434,14 +478,21 @@ bool CspDirectRasterBridge::resolveLayerMaskOffscreen(uintptr_t layerObj, uint16
         return checkCand(cachedMaskOff);
     }
 
+    // Check known Layer Mask offset (+0x98 across CSP & UDM) first before fallback scanning
+    auto tryLearnMaskAt = [&](int candOff) -> bool {
+        if (!checkCand(candOff)) return false;
+        layerMaskOffset_.store(candOff, std::memory_order_relaxed);
+        std::ostringstream oss;
+        oss << "Learned native LayerMask->Offscreen offset: +0x" << std::hex << candOff;
+        writeDirectLog(oss.str());
+        return true;
+    };
+
+    if (tryLearnMaskAt(0x98)) return true;
+    if (tryLearnMaskAt(0xA8)) return true;
     for (int candOff = 0x10; candOff < 0x180; candOff += 8) {
-        if (checkCand(candOff)) {
-            layerMaskOffset_.store(candOff, std::memory_order_relaxed);
-            std::ostringstream oss;
-            oss << "Learned native LayerMask->Offscreen offset: +0x" << std::hex << candOff;
-            writeDirectLog(oss.str());
-            return true;
-        }
+        if (candOff == 0x98 || candOff == 0xA8) continue;
+        if (tryLearnMaskAt(candOff)) return true;
     }
     return false;
 }
@@ -457,12 +508,7 @@ bool CspDirectRasterBridge::isWritableRasterLayer(uintptr_t layerObj, uint16_t c
         return false;
     }
     uintptr_t offPtr = 0, offCtrl = 0;
-    if (!resolveLayerOffscreen(layerObj, canvasW, canvasH, offPtr, offCtrl)) return false;
-    // Reject non-RGB offscreens (e.g. 3D layers, selection/mask/tone-only objects)
-    TriglavOffscreenWrapper wrap{};
-    buildWrapper(wrap, offPtr, offCtrl, false);
-    TriglavPlugInInt r = 2, g = 1, b = 0;
-    return safeGetRgbIndices(offSvc_, reinterpret_cast<TriglavPlugInOffscreenObject>(&wrap), r, g, b);
+    return resolveLayerOffscreen(layerObj, canvasW, canvasH, offPtr, offCtrl);
 }
 
 bool CspDirectRasterBridge::getNativeLayerExtentRect(uintptr_t layerObj, uint16_t canvasW, uint16_t canvasH,
@@ -630,7 +676,7 @@ bool CspDirectRasterBridge::readNativeLayerRectRGBA(uintptr_t layerObj, uint16_t
     auto wrapObj = reinterpret_cast<TriglavPlugInOffscreenObject>(&wrap);
 
     TriglavPlugInInt rIdx = 2, gIdx = 1, bIdx = 0;
-    safeGetRgbIndices(offSvc_, wrapObj, rIdx, gIdx, bIdx);
+    if (!safeGetRgbIndices(offSvc_, wrapObj, rIdx, gIdx, bIdx)) return false;
 
     outRGBA.assign(static_cast<size_t>(w) * h * 4, 0);
 
@@ -688,7 +734,7 @@ bool CspDirectRasterBridge::writeNativeLayerRectRGBA(uintptr_t layerObj, uintptr
     auto wrapObj = reinterpret_cast<TriglavPlugInOffscreenObject>(&wrap);
 
     TriglavPlugInInt rIdx = 2, gIdx = 1, bIdx = 0;
-    safeGetRgbIndices(offSvc_, wrapObj, rIdx, gIdx, bIdx);
+    if (!safeGetRgbIndices(offSvc_, wrapObj, rIdx, gIdx, bIdx)) return false;
 
     bool ok = true;
     constexpr int kChunk = 512;
