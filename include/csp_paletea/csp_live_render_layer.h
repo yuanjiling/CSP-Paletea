@@ -48,8 +48,9 @@ struct CspBootstrapResult {
     uint32_t getCtrlForItemRva   = 0;
     uint32_t activeItemOffset    = 0x318;
 
-    // O(1) native SelectThisLayer_Func
+    // O(1) native SelectThisLayer_Func & direct DeleteLayer_Func (bypasses UI focus/command router)
     uint32_t selectLayerFuncRva  = 0;
+    uint32_t deleteLayerFuncRva  = 0;
 
     bool hasCore() const {
         return controllerRootRva && commandLookupRva && commandDispatchRva &&

@@ -111,6 +111,7 @@ void RoomServer::initRoomState(const RoomConfig& cfg) {
     incomingProjBytes_.clear();
     clients_.clear();
     peers_.clear();
+    layerOwnerNickname_.clear();
     pendingUndo_.clear();
     if (!cfg.baseProjectBytes.empty() && !cfg.baseProjectFileName.empty()) {
         sharedBaseProjectBytes_ = std::make_shared<const std::vector<uint8_t>>(cfg.baseProjectBytes);
@@ -227,6 +228,7 @@ void RoomServer::stop(CanvasEngine* retiredCanvas) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         clients_.clear();
         peers_.clear();
+        layerOwnerNickname_.clear();
         pendingUndo_.clear();
         sharedBaseProjectBytes_.reset();
     }
@@ -541,12 +543,13 @@ void RoomServer::clientLoop(std::shared_ptr<ClientConn> conn, std::shared_ptr<Fr
         PaleteaSocket s = conn->loadSock();
         if (s != kInvalidSocket) shutdownPaleteaSocket(s);
     }
-    if (conn->sendWorker.joinable()) {
-        conn->sendWorker.join();
-    }
-
+    // Remove from active room membership BEFORE joining sendWorker (which may wait on a stalled TCP send)
+    // so an immediate reconnect sees the old session as offline and cleanly reclaims its layers!
     if (conn->userId != 0) {
         removeClient(conn->userId);
+    }
+    if (conn->sendWorker.joinable()) {
+        conn->sendWorker.join();
     }
     conn->closeSockOnce();
 
@@ -677,6 +680,7 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
                     LayerMeta updated = existing.meta;
                     updated.ownerUserId = uid;
                     if (canvas_.updateLayer(updated)) {
+                        layerOwnerNickname_[updated.layerId] = nickname;
                         reclaimedUpdates.push_back(std::move(updated));
                         reclaimedExistingLayer = true;
                     }
@@ -690,12 +694,18 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
             const std::string suffix = " (" + nickname + ")";
             for (const Layer& existing : canvas_.layers()) {
                 if (existing.meta.ownerUserId == 0 || existing.meta.ownerUserId == uid) continue;
+                if (lastHostUserId_ != 0 && existing.meta.ownerUserId == lastHostUserId_) continue;
                 if (clients_.find(existing.meta.ownerUserId) != clients_.end()) continue; // still online
-                if (existing.meta.name.size() >= suffix.size() &&
-                    existing.meta.name.compare(existing.meta.name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                auto nickIt = layerOwnerNickname_.find(existing.meta.layerId);
+                const bool matchedRecordedOwner = (nickIt != layerOwnerNickname_.end() && nickIt->second == nickname);
+                const bool matchedNameSuffix =
+                    (existing.meta.name.size() >= suffix.size() &&
+                     existing.meta.name.compare(existing.meta.name.size() - suffix.size(), suffix.size(), suffix) == 0);
+                if (matchedRecordedOwner || matchedNameSuffix) {
                     LayerMeta updated = existing.meta;
                     updated.ownerUserId = uid;
                     if (canvas_.updateLayer(updated)) {
+                        layerOwnerNickname_[updated.layerId] = nickname;
                         reclaimedUpdates.push_back(std::move(updated));
                         reclaimedExistingLayer = true;
                     }
@@ -801,6 +811,7 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
             lm.allowOthersEdit = true; // Others can also draw on this layer!
             lm.name = "图层 " + std::to_string(nextAvailableDisplayNumberLocked(false)) + " (" + nickname + ")";
             canvas_.createLayer(lm);
+            layerOwnerNickname_[lm.layerId] = nickname;
 
             Frame lc;
             lc.header.type = MsgType::LayerCreate;
@@ -1013,6 +1024,10 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
                         " (" + creatorNick + ")";
         }
         if (canvas_.createLayer(meta)) {
+            auto pit = peers_.find(uid);
+            if (pit != peers_.end() && !pit->second.nickname.empty()) {
+                layerOwnerNickname_[meta.layerId] = pit->second.nickname;
+            }
             Frame out;
             out.header.type = MsgType::LayerCreate;
             out.header.userId = uid;
@@ -1059,6 +1074,7 @@ void RoomServer::handleClientFrame(const std::shared_ptr<ClientConn>& conn, cons
         }
         if (existing->meta.ownerUserId == uid || uid == hostUserId_) {
             if (canvas_.deleteLayer(layerId)) {
+                layerOwnerNickname_.erase(layerId);
                 Frame out;
                 out.header.type = MsgType::LayerDelete;
                 out.header.userId = uid;

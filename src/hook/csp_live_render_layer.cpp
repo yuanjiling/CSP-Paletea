@@ -566,6 +566,26 @@ bool CspLiveRenderLayer::scanPeImage(const uint8_t* scanBase, uint32_t scanSize,
         }
     }
 
+    // 7. Direct native DeleteLayer_Func (takes shared_ptr<Document>* param1, bypasses UI focus/command router!)
+    //    Uniquely identified by loading undo string resource 0x0F003D ("Delete Layer"), incrementing param1's
+    //    shared_ptr refcount right after, and taking shared_ptr<Document>* in rcx (reads [rcx] and [rcx+8]).
+    {
+        std::set<uint32_t> deleteFuncs;
+        for (uint32_t at : code.Find("4C 8B C0 BA 3D 00 0F 00 48 8D 4C 24 ?? E8 ?? ?? ?? ??")) {
+            const auto fn = code.Containing(at);
+            if (!fn.begin || fn.end <= at) continue;
+            const uint32_t afterEnd = std::min<uint32_t>(fn.end, at + 0x48);
+            const uint32_t prologEnd = std::min<uint32_t>(fn.end, fn.begin + 0x60);
+            if (code.Find("48 85 C0 74 04 F0 FF 40 08", at, afterEnd).empty()) continue;
+            if (code.Find("48 8B 01", fn.begin, prologEnd).empty()) continue;
+            if (code.Find("48 8B 41 08", fn.begin, prologEnd).empty()) continue;
+            deleteFuncs.insert(fn.begin);
+        }
+        if (deleteFuncs.size() == 1) {
+            out.deleteLayerFuncRva = *deleteFuncs.begin();
+        }
+    }
+
     if (!out.folderNewTokenRva && !seenFolderCmdNames.empty()) {
         std::string joined;
         for (size_t i = 0; i < seenFolderCmdNames.size(); ++i) {
@@ -700,6 +720,11 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
     } else {
         writeLiveLog("SelectThisLayer_Func AOB not matched (will use CSPAddrTable or command-walk fallback)");
     }
+    if (res.deleteLayerFuncRva) {
+        std::ostringstream delOss;
+        delOss << "Located dynamic DeleteLayer_Func via AOB! RVA=0x" << std::hex << res.deleteLayerFuncRva;
+        writeLiveLog(delOss.str());
+    }
 
     auto makeCmdFn = [lookupFn, dispatchFn, &ptrOf](uint32_t tokRva) -> std::function<bool()> {
         const void* tok = reinterpret_cast<const void*>(ptrOf(tokRva));
@@ -720,7 +745,8 @@ bool CspLiveRenderLayer::initializeInCurrentProcess() {
         makeCmdFn(res.layerSelectUpTokenRva),
         makeCmdFn(res.layerSelectDnTokenRva),
         makeCmdFn(res.folderNewTokenRva),
-        ptrOf(res.selectLayerFuncRva));
+        ptrOf(res.selectLayerFuncRva),
+        ptrOf(res.deleteLayerFuncRva));
 
     if (res.menuResizeLabelRva && res.layerNameOffset && res.layerNameVtableRva) {
         CspDirectRasterBridge::instance().initLayerNaming(

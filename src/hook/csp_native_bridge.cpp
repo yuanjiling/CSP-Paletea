@@ -202,7 +202,8 @@ void CspNativeBridge::setDynamicFallbacks(uintptr_t controllerRootAddr,
                                           std::function<bool()> selectUpViaCommand,
                                           std::function<bool()> selectDownViaCommand,
                                           std::function<bool()> createFolderViaCommand,
-                                          uintptr_t selectLayerFuncAddr) {
+                                          uintptr_t selectLayerFuncAddr,
+                                          uintptr_t deleteLayerFuncAddr) {
     if (controllerRootAddr != 0) {
         if (addrCanvasSizeBase_ == 0) addrCanvasSizeBase_ = controllerRootAddr;
         if (addrLayerBase_ == 0)      addrLayerBase_      = controllerRootAddr;
@@ -210,6 +211,9 @@ void CspNativeBridge::setDynamicFallbacks(uintptr_t controllerRootAddr,
     }
     if (selectLayerFuncAddr != 0 && addrSelectLayerFunc_ == 0) {
         addrSelectLayerFunc_ = selectLayerFuncAddr;
+    }
+    if (deleteLayerFuncAddr != 0 && addrDeleteLayerFunc_ == 0) {
+        addrDeleteLayerFunc_ = deleteLayerFuncAddr;
     }
     if (createLayerViaCommand)  createLayerCommandFallback_  = std::move(createLayerViaCommand);
     if (createFolderViaCommand) createFolderCommandFallback_ = std::move(createFolderViaCommand);
@@ -1196,6 +1200,30 @@ bool safeInvokeSelectLayerFunc(uintptr_t layerBaseAddr, uintptr_t selectFuncAddr
     }
 }
 
+bool safeInvokeDeleteLayerFunc(uintptr_t layerBaseAddr, uintptr_t deleteFuncAddr) {
+    if (!layerBaseAddr || !deleteFuncAddr) return false;
+    if (!CspNativeBridge::isPtrValid(layerBaseAddr)) return false;
+
+    uintptr_t base = *reinterpret_cast<const uintptr_t*>(layerBaseAddr);
+    if (!CspNativeBridge::isPtrValid(base + 0x1D8)) return false;
+
+    uintptr_t refPtr = *reinterpret_cast<const uintptr_t*>(base + 0x1D8);
+    if (!CspNativeBridge::isPtrValid(refPtr + 8, 4)) return false;
+    uintptr_t p0 = *reinterpret_cast<const uintptr_t*>(base + 0x1D0);
+    if (!CspNativeBridge::isPtrValid(p0 + 0x30)) return false;
+
+    __try {
+        uintptr_t param1[2]{ p0, *reinterpret_cast<const uintptr_t*>(p0 + 0x30) };
+        InterlockedIncrement(reinterpret_cast<LONG*>(refPtr + 8));
+
+        using DeleteFn = void(*)(void*);
+        reinterpret_cast<DeleteFn>(deleteFuncAddr)(param1);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 } // namespace
 
 bool CspNativeBridge::canCreateNativeFolder() const {
@@ -1213,11 +1241,25 @@ bool CspNativeBridge::setNativeFolderOpen(uintptr_t folderPtr, bool open) const 
     return safeSetFolderOpenFlag(folderPtr, layoutOffsets_.folderFlagsOffset, open);
 }
 
-bool CspNativeBridge::deleteNativeLayer() const {
+bool CspNativeBridge::deleteNativeLayerDirect() const {
+    if (addrLayerBase_ && addrDeleteLayerFunc_) {
+        return safeInvokeDeleteLayerFunc(addrLayerBase_, addrDeleteLayerFunc_);
+    }
+    return false;
+}
+
+bool CspNativeBridge::deleteNativeLayerViaCommand() const {
     if (deleteLayerCommandFallback_) {
         return deleteLayerCommandFallback_();
     }
     return false;
+}
+
+bool CspNativeBridge::deleteNativeLayer() const {
+    if (deleteNativeLayerDirect()) {
+        return true;
+    }
+    return deleteNativeLayerViaCommand();
 }
 
 bool CspNativeBridge::moveNativeLayerUp() const {

@@ -123,6 +123,7 @@ private:
 
     std::unordered_map<uint8_t, std::shared_ptr<ClientConn>> clients_;
     std::unordered_map<uint8_t, PeerInfo>                    peers_;
+    std::unordered_map<uint32_t, std::string>                layerOwnerNickname_;
 
     // Pending undo capture per userId during an active stroke (dirty-rect scoped so
     // two users drawing on the same layer don't clobber each other's strokes on Undo)

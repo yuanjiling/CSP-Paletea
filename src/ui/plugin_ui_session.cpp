@@ -482,9 +482,10 @@ bool TeaDrawWindow::autoOpenBlankCanvasInCsp(uint16_t cw, uint16_t ch) {
         return false;
     }
 
-    preAutoOpenDocRootPtr_ = CspNativeBridge::instance().getCurrentDocumentRootPtr();
-    autoOpenedBlankCanvas_ = true;
-    waitingForBlankCanvas_ = true;
+    preAutoOpenDocRootPtr_  = CspNativeBridge::instance().getCurrentDocumentRootPtr();
+    autoOpenedBlankCanvas_  = true;
+    openedBlankPaperCanvas_ = true;
+    waitingForBlankCanvas_  = true;
     waitingForProjectOpen_ = true;
     projectOpenStartTick_  = GetTickCount64();
 
@@ -667,6 +668,7 @@ void TeaDrawWindow::handleAsyncConnectResult(AsyncConnectResult* rawRes) {
         directRasterMode_        = true;
         startDirectCommitObserver();
         autoOpenedBlankCanvas_   = false;
+        openedBlankPaperCanvas_  = false;
         waitingForBlankCanvas_   = false;
         matchedLocalClipProject_ = false;
         // NOTE: Do NOT reset projectFileIncoming_ here! connectToRoom() on connectThread_ may have
@@ -1107,6 +1109,9 @@ void TeaDrawWindow::handleUnexpectedDisconnect() {
         creatingNativeForRoom_.clear();
         deferredRemoteWriteLayers_.clear();
         failedRemoteWriteRects_.clear();
+        pendingRemoteDeletes_.clear();
+        pendingRemoteDeletePtrs_.clear();
+        remoteDeleteInFlight_.store(false, std::memory_order_release);
         layerOrderSync_.reset();
     }
     {
@@ -1528,6 +1533,9 @@ void TeaDrawWindow::onDisconnect() {
         failedRemoteWriteRects_.clear();
         pendingUserNativeLayers_.clear();
         pendingUserNativePtrs_.clear();
+        pendingRemoteDeletes_.clear();
+        pendingRemoteDeletePtrs_.clear();
+        remoteDeleteInFlight_.store(false, std::memory_order_release);
     }
     {
         std::lock_guard<std::mutex> lk(sendQueueMutex_);
@@ -1550,6 +1558,7 @@ void TeaDrawWindow::onDisconnect() {
     waitingForProjectOpen_   = false;
     waitingForBlankCanvas_   = false;
     autoOpenedBlankCanvas_   = false;
+    openedBlankPaperCanvas_  = false;
     matchedLocalClipProject_ = false;
     docBindingBlocked_       = false;
     projectFileIncoming_.store(false, std::memory_order_release);

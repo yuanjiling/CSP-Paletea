@@ -279,6 +279,7 @@ private:
     bool                               waitingForProjectOpen_   = false;
     bool                               waitingForBlankCanvas_   = false;
     bool                               autoOpenedBlankCanvas_   = false;
+    bool                               openedBlankPaperCanvas_  = false;
     bool                               matchedLocalClipProject_ = false;
     bool                               docBindingBlocked_       = false;
     std::atomic<bool>                  projectFileIncoming_{false};
@@ -385,6 +386,17 @@ private:
     };
     std::deque<PendingLocalNativeLayer>               pendingUserNativeLayers_;
     std::unordered_set<uintptr_t>                     pendingUserNativePtrs_;
+    struct PendingRemoteDeleteLayer {
+        uint32_t  roomLayerId = 0;
+        uintptr_t nativePtr   = 0;
+        uintptr_t nativeCtrl  = 0;
+        int       attempts    = 0;
+        uint64_t  nextTryTick = 0;
+        bool      fallbackApplied = false;
+    };
+    std::deque<PendingRemoteDeleteLayer>              pendingRemoteDeletes_;
+    std::unordered_set<uintptr_t>                     pendingRemoteDeletePtrs_;
+    std::atomic<bool>                                 remoteDeleteInFlight_{false};
     std::atomic<bool>                                 hostImportInFlight_{false};
     std::atomic<bool>                                 directPollInFlight_{false};
     std::shared_ptr<std::atomic<bool>>                cspCommitQueued_    = std::make_shared<std::atomic<bool>>(false);

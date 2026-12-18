@@ -3344,6 +3344,219 @@ int main() {
         bhSrv.stop();
     }
 
+    // 53. Verify CspNativeBridge direct DeleteLayer 1-arg ABI & command fallback priority
+    {
+        struct FakeDocObj {
+            uintptr_t pad[6]{}; // 0x00..0x2F
+            uintptr_t ctrl = 0; // +0x30
+        };
+        struct FakeRefCtrl {
+            uintptr_t vtbl = 0;
+            LONG strong = 1;
+            LONG weak = 1;
+        };
+        struct FakeLayerBase {
+            uint8_t pad[0x1D0]{};
+            uintptr_t docObj = 0;  // +0x1D0
+            uintptr_t docRef = 0;  // +0x1D8
+        };
+
+        static uintptr_t sDelParam0 = 0;
+        static uintptr_t sDelParam1 = 0;
+        static int sDelDirectCalls = 0;
+        sDelParam0 = 0;
+        sDelParam1 = 0;
+        sDelDirectCalls = 0;
+
+        auto fakeDeleteFn = [](void* param1) {
+            auto* p = reinterpret_cast<uintptr_t*>(param1);
+            sDelParam0 = p[0];
+            sDelParam1 = p[1];
+            ++sDelDirectCalls;
+        };
+        void(*delFnPtr)(void*) = fakeDeleteFn;
+
+        FakeRefCtrl refCtrl{};
+        FakeDocObj docObj{};
+        docObj.ctrl = reinterpret_cast<uintptr_t>(&refCtrl);
+        FakeLayerBase layerBase{};
+        layerBase.docObj = reinterpret_cast<uintptr_t>(&docObj);
+        layerBase.docRef = reinterpret_cast<uintptr_t>(&refCtrl);
+        uintptr_t basePtrStorage = reinterpret_cast<uintptr_t>(&layerBase);
+
+        int cmdFallbackCalls = 0;
+        auto& native = CspNativeBridge::instance();
+        native.setLayerBaseForTest(0);
+        native.setDynamicFallbacks(
+            reinterpret_cast<uintptr_t>(&basePtrStorage),
+            nullptr,
+            [&]() { ++cmdFallbackCalls; return true; },
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            0,
+            reinterpret_cast<uintptr_t>(delFnPtr));
+
+        EXPECT(native.hasDirectDeleteLayerFunc(), "Direct DeleteLayer_Func is registered");
+        EXPECT(native.deleteNativeLayer(), "deleteNativeLayer succeeds via direct 1-arg ABI");
+        EXPECT(sDelDirectCalls == 1 && cmdFallbackCalls == 0,
+               "deleteNativeLayer prefers direct native delete over UI command router");
+        EXPECT(sDelParam0 == reinterpret_cast<uintptr_t>(&docObj) &&
+               sDelParam1 == reinterpret_cast<uintptr_t>(&refCtrl) &&
+               refCtrl.strong == 2,
+               "Direct DeleteLayer receives exact shared_ptr<Document> param1[2] with incremented strong refcount");
+        EXPECT(native.deleteNativeLayerViaCommand() && cmdFallbackCalls == 1,
+               "deleteNativeLayerViaCommand remains independently callable as secondary fallback");
+    }
+
+    // 54. Regression Test: Remote-server peer rejoin reclaims renamed layers without spawning duplicate layers,
+    //     preserves snapshot pixels on reclaimed layers, and never lets a same-nick guest steal offline host layers!
+    {
+        MultiRoomServer mrs;
+        MultiRoomServerConfig mcfg;
+        mcfg.port = 0;
+        mcfg.maxRooms = 4;
+        mcfg.maxCanvasSize = 2048;
+        mcfg.idleTimeoutSeconds = 0;
+        std::string merr;
+        EXPECT(mrs.start(mcfg, &merr), "MultiRoomServer starts for rejoin reclaim test");
+
+        RoomClient host;
+        EXPECT(host.createRemoteRoom("127.0.0.1", mrs.boundPort(), "HostArt", "pw", 256, 256, "RejoinRoom", true, &merr),
+               "Host creates remote room");
+        const std::string rid = host.roomId();
+        const uint64_t hTok   = host.hostToken();
+        EXPECT(!rid.empty() && hTok != 0, "Remote room assigns roomId and hostToken");
+        EXPECT(waitUntil([&]() { return host.getLayerList().size() == 1; }), "Host auto-layer created");
+
+        RoomClient peer;
+        EXPECT(peer.connectToRoom("127.0.0.1", mrs.boundPort(), "FriendArt", "pw", &merr, false, rid, 0),
+               "Peer joins remote room");
+        EXPECT(waitUntil([&]() { return peer.getLayerList().size() == 2 && host.getLayerList().size() == 2; }),
+               "Both see 2 layers (Host + Peer)");
+
+        // Peer renames their auto-created layer (removing the "(FriendArt)" suffix!) and creates a custom-named layer
+        uint32_t peerLid1 = 0;
+        for (const auto& l : peer.getLayerList()) {
+            if (l.ownerUserId == peer.localUserId()) peerLid1 = l.layerId;
+        }
+        EXPECT(peerLid1 != 0, "Peer owns their auto-created layer");
+        {
+            LayerMeta renamed;
+            for (const auto& l : peer.getLayerList()) {
+                if (l.layerId == peerLid1) renamed = l;
+            }
+            renamed.name = "线稿";
+            EXPECT(peer.sendUpdateLayer(renamed), "Peer renames auto-layer to custom name without nickname suffix");
+            EXPECT(peer.sendCreateLayer("阴影", true), "Peer creates second custom-named layer");
+        }
+        EXPECT(waitUntil([&]() {
+            auto ls = host.getLayerList();
+            if (ls.size() != 3) return false;
+            bool hasL1 = false, hasL2 = false;
+            for (const auto& l : ls) {
+                if (l.layerId == peerLid1 && l.name == "线稿") hasL1 = true;
+                if (l.name == "阴影") hasL2 = true;
+            }
+            return hasL1 && hasL2;
+        }), "Host sees both custom-named peer layers");
+
+        uint32_t peerLid2 = 0;
+        for (const auto& l : peer.getLayerList()) {
+            if (l.name == "阴影") peerLid2 = l.layerId;
+        }
+        EXPECT(peerLid2 != 0, "Found second peer layer id");
+
+        // Paint pixels onto peerLid1 so we verify snapshot preserves pixels on reclaimed own layers
+        {
+            TilePatchCmd tp;
+            tp.layerId = peerLid1;
+            tp.x = 8; tp.y = 8; tp.w = 16; tp.h = 16;
+            std::vector<uint8_t> rgba(16 * 16 * 4, 0);
+            for (size_t i = 0; i < 16 * 16; ++i) {
+                rgba[i * 4 + 0] = 200;
+                rgba[i * 4 + 1] = 40;
+                rgba[i * 4 + 2] = 90;
+                rgba[i * 4 + 3] = 255;
+            }
+            tp.rleRGBA = rleEncodeRGBA(rgba.data(), 16 * 16);
+            EXPECT(peer.sendTilePatch(tp), "Peer paints pixels on renamed layer");
+        }
+        EXPECT(waitUntil([&]() {
+            bool hasPx = false;
+            host.withCanvas([&](const CanvasEngine& eng) {
+                if (const Layer* l = eng.findLayer(peerLid1)) hasPx = l->pixels.hasAnyNonZeroAlpha();
+            });
+            return hasPx;
+        }), "Host receives peer pixels");
+
+        // Peer disconnects (simulating crash / manual leave) and rejoins manually (isReconnect=false)
+        peer.disconnect();
+        EXPECT(waitUntil([&]() { return host.getPeerList().size() == 1; }), "Host sees peer leave");
+
+        RoomClient peerRejoin;
+        EXPECT(peerRejoin.connectToRoom("127.0.0.1", mrs.boundPort(), "FriendArt", "pw", &merr, false, rid, 0),
+               "Peer rejoins remote room manually");
+        EXPECT(waitUntil([&]() {
+            return !peerRejoin.snapshotInProgress() && peerRejoin.getPeerList().size() == 2 &&
+                   peerRejoin.getLayerList().size() == 3;
+        }), "Rejoined peer receives snapshot with exact same 3 layers (zero extra duplicate layers)");
+
+        // Sleep briefly to confirm server did NOT auto-create a 4th layer after snapshot
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        auto rejoinLayers = peerRejoin.getLayerList();
+        EXPECT(rejoinLayers.size() == 3 && host.getLayerList().size() == 3,
+               "No extra duplicate layer spawned when peer with renamed layers rejoins remote room");
+
+        bool own1 = false, own2 = false, hostKept = false;
+        for (const auto& l : rejoinLayers) {
+            if (l.layerId == peerLid1 && l.ownerUserId == peerRejoin.localUserId() && l.name == "线稿") own1 = true;
+            if (l.layerId == peerLid2 && l.ownerUserId == peerRejoin.localUserId() && l.name == "阴影") own2 = true;
+            if (l.layerId != peerLid1 && l.layerId != peerLid2 && l.ownerUserId == host.localUserId()) hostKept = true;
+        }
+        EXPECT(own1 && own2 && hostKept,
+               "Rejoined peer reclaimed BOTH renamed layers while host layer stayed owned by host");
+
+        bool reclaimedHasPixels = false;
+        peerRejoin.withCanvas([&](const CanvasEngine& eng) {
+            if (const Layer* l = eng.findLayer(peerLid1)) {
+                reclaimedHasPixels = l->pixels.hasAnyNonZeroAlpha();
+            }
+        });
+        EXPECT(reclaimedHasPixels, "Rejoined peer CanvasEngine contains full snapshot pixels of reclaimed own layer");
+
+        // Verify offline host's layers cannot be stolen by a non-host peer using the host's nickname
+        const uint8_t oldHostUid = host.localUserId();
+        host.disconnect();
+        EXPECT(waitUntil([&]() { return peerRejoin.getPeerList().size() == 1; }), "Peer sees host temporarily leave");
+
+        RoomClient imposter;
+        EXPECT(imposter.connectToRoom("127.0.0.1", mrs.boundPort(), "HostArt", "pw", &merr, false, rid, 0),
+               "Same-nick non-host guest joins while host is offline");
+        EXPECT(waitUntil([&]() { return !imposter.snapshotInProgress() && imposter.getLayerList().size() == 4; }),
+               "Same-nick guest gets their own fresh layer instead of stealing offline host layer");
+        bool hostLayerUntouched = false;
+        for (const auto& l : imposter.getLayerList()) {
+            if (l.layerId == 1 && l.ownerUserId == oldHostUid) hostLayerUntouched = true;
+        }
+        EXPECT(hostLayerUntouched, "Offline host layer remains untouched by same-nick guest");
+
+        // Real host returns with hostToken and reclaims their layer
+        RoomClient hostBack;
+        EXPECT(hostBack.connectToRoom("127.0.0.1", mrs.boundPort(), "HostArt", "pw", &merr, false, rid, hTok),
+               "Real host returns with hostToken");
+        EXPECT(waitUntil([&]() {
+            if (hostBack.snapshotInProgress()) return false;
+            for (const auto& l : hostBack.getLayerList()) {
+                if (l.layerId == 1 && l.ownerUserId == hostBack.localUserId()) return true;
+            }
+            return false;
+        }), "Returning host reclaims host layer with hostToken");
+
+        hostBack.disconnect();
+        imposter.disconnect();
+        peerRejoin.disconnect();
+        mrs.stop();
+    }
+
     std::cout << "=== ALL TESTS PASSED! ===\n";
     return 0;
 }

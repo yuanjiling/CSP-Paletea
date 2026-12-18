@@ -110,6 +110,9 @@ public:
     bool canCreateNativeFolder() const;
     bool createNativeFolder() const;
     bool setNativeFolderOpen(uintptr_t folderPtr, bool open) const;
+    bool hasDirectDeleteLayerFunc() const { return addrLayerBase_ != 0 && addrDeleteLayerFunc_ != 0; }
+    bool deleteNativeLayerDirect() const;
+    bool deleteNativeLayerViaCommand() const;
     bool deleteNativeLayer() const;
     bool moveNativeLayerUp() const;
     bool moveNativeLayerDown() const;
@@ -135,11 +138,14 @@ public:
                              std::function<bool()> selectUpViaCommand = nullptr,
                              std::function<bool()> selectDownViaCommand = nullptr,
                              std::function<bool()> createFolderViaCommand = nullptr,
-                             uintptr_t selectLayerFuncAddr = 0);
+                             uintptr_t selectLayerFuncAddr = 0,
+                             uintptr_t deleteLayerFuncAddr = 0);
 
     // Dynamically learned LayerObject field offsets (auto-adapts to CSP 5.0 vs 5.2.1+ struct layout!)
     void setLayerLayoutOffsets(const NativeLayerLayoutOffsets& offsets) { layoutOffsets_ = offsets; }
     const NativeLayerLayoutOffsets& layerLayoutOffsets() const { return layoutOffsets_; }
+
+    void setLayerBaseForTest(uintptr_t addr) { addrLayerBase_ = addr; }
 
 private:
     CspNativeBridge() = default;
@@ -159,6 +165,7 @@ private:
     uintptr_t addrLayerBase_          = 0; // LayerObject_Base
     uintptr_t addrCreateLayerFunc_    = 0; // LayerObject_CreateLayer_Func
     uintptr_t addrSelectLayerFunc_    = 0; // LayerObject_SelectThisLayer_Func
+    uintptr_t addrDeleteLayerFunc_    = 0; // Direct DeleteLayer_Func (1-arg param1[2] ABI)
     uintptr_t addrMoveUpFunc_         = 0; // LayerObject_MoveUp_Func
     uintptr_t addrMoveDownFunc_       = 0; // LayerObject_MoveDown_Func
     uintptr_t addrGetMenuParam2Func_  = 0; // LayerObject_GetMenuFuncParam2_Func
