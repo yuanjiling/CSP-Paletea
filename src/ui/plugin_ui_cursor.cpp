@@ -694,13 +694,13 @@ void TeaDrawWindow::sendLocalCspCursorIfMoved() {
         cx = std::clamp(static_cast<float>(dcx), 0.0f, cw);
         cy = std::clamp(static_cast<float>(dcy), 0.0f, ch);
     } else {
-        RECT canvasRc{};
-        if (!getCspEstimatedCanvasScreenRect(canvasRc)) return;
-        if (!PtInRect(&canvasRc, pt)) return;
-        const int rw = std::max<int>(1, canvasRc.right - canvasRc.left);
-        const int rh = std::max<int>(1, canvasRc.bottom - canvasRc.top);
-        cx = (static_cast<float>(pt.x - canvasRc.left) / static_cast<float>(rw)) * cw;
-        cy = (static_cast<float>(pt.y - canvasRc.top) / static_cast<float>(rh)) * ch;
+        // Without an exact ViewportTransform (e.g. unsupported CSP/UDM build), never broadcast naive
+        // unzoomed screen-ratio coordinates that would fly off teammates' canvases when zoomed/panned!
+        if (drawing) {
+            strokeFastBboxValid_ = false;
+            wasPenDownOnCanvas_  = true;
+        }
+        return;
     }
 
     if (drawing) {

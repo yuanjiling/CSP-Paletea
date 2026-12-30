@@ -3557,6 +3557,303 @@ int main() {
         mrs.stop();
     }
 
+    // 55. Verify UDM 3.0.7.0 / multi-version CspDirectRasterBridge dynamic adaptation:
+    //     (a) TriglavOffscreenWrapper flag template learning via 1x1 + 3x5 createPlaneProc (non-q[7] slot),
+    //     (b) dynamic resolveActiveDocController scan when active doc shifts away from app + 0x1D0,
+    //     (c) dynamic app_list_scan viewport resolution when GetCtrl == nullptr and shelf layout differs!
+    {
+        auto& direct = CspDirectRasterBridge::instance();
+        direct.resetLearnedOffsetsForTest();
+        direct.setWrapperVtableForTest(0);
+
+        struct MockWrapper {
+            uint64_t q[24]{};
+        };
+        struct MockBmp {
+            int w = 0, h = 0;
+            std::vector<uint8_t> data;
+        };
+        struct MockCtrlBlock {
+            void* vtable = nullptr;
+            int32_t strong = 10;
+            int32_t weak   = 10;
+        };
+        static void (*sCtrlVt[4])(void*) = {
+            [](void*) {}, [](void*) {}, [](void*) {}, [](void*) {}
+        };
+
+        // --- 55a: Plane wrapper flags (q[7]=0x600000001, q[8]=1 from real CSP/UDM createPlaneProc)
+        //          must NEVER leak into raster layer offscreen wrappers (which require q[7]=0x200000001, q[8]=0)! ---
+        static MockWrapper sPlane1{};
+        static uint64_t sObservedQ7 = 0, sObservedQ8 = 999;
+        static int sSetBmpCalls = 0;
+        sObservedQ7 = 0; sObservedQ8 = 999;
+        sSetBmpCalls = 0;
+
+        static uint64_t sDummyVtable[2] = { 0x140010000ULL, 0x140020000ULL };
+        sPlane1 = {};
+        sPlane1.q[0] = reinterpret_cast<uintptr_t>(&sDummyVtable[0]);
+        sPlane1.q[7] = 0x0000000600000001ULL; // real plane-only flag observed on CSP 5.1/5.2 & UDM 3.0.7
+        sPlane1.q[8] = 1ULL;                  // real plane-only flag observed on CSP 5.1/5.2 & UDM 3.0.7
+
+        struct UdmTriglav {
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API createPlane(TriglavPlugInOffscreenObject* out,
+                                                                   TriglavPlugInInt, TriglavPlugInInt,
+                                                                   TriglavPlugInInt) {
+                *out = reinterpret_cast<TriglavPlugInOffscreenObject>(&sPlane1);
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API releasePlane(TriglavPlugInOffscreenObject) {
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getWidth(TriglavPlugInInt* out, TriglavPlugInOffscreenObject offObj) {
+                const auto* w = reinterpret_cast<const MockWrapper*>(offObj);
+                // Real CSP/UDM rejects layer offscreen probes if plane-only q[7]=0x600000001 or q[8]=1 is set!
+                if (w->q[7] != 0x0000000100000001ULL || w->q[8] != 0) return kTriglavPlugInCallResultFailed;
+                *out = 64;
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getHeight(TriglavPlugInInt* out, TriglavPlugInOffscreenObject offObj) {
+                const auto* w = reinterpret_cast<const MockWrapper*>(offObj);
+                if (w->q[7] != 0x0000000100000001ULL || w->q[8] != 0) return kTriglavPlugInCallResultFailed;
+                *out = 64;
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getRgbIdx(TriglavPlugInInt* r, TriglavPlugInInt* g, TriglavPlugInInt* b,
+                                                                 TriglavPlugInOffscreenObject offObj) {
+                const auto* w = reinterpret_cast<const MockWrapper*>(offObj);
+                if ((w->q[7] != 0x0000000100000001ULL && w->q[7] != 0x0000000200000001ULL) || w->q[8] != 0) {
+                    return kTriglavPlugInCallResultFailed;
+                }
+                *r = 0; *g = 1; *b = 2;
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getBitmap(TriglavPlugInBitmapObject, const TriglavPlugInPoint*,
+                                                                 TriglavPlugInOffscreenObject, const TriglavPlugInPoint*,
+                                                                 TriglavPlugInInt, TriglavPlugInInt, TriglavPlugInInt) {
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API setBitmap(TriglavPlugInOffscreenObject offObj, const TriglavPlugInPoint*,
+                                                                 TriglavPlugInBitmapObject, const TriglavPlugInPoint*,
+                                                                 TriglavPlugInInt, TriglavPlugInInt, TriglavPlugInInt) {
+                const auto* w = reinterpret_cast<const MockWrapper*>(offObj);
+                sObservedQ7 = w->q[7];
+                sObservedQ8 = w->q[8];
+                ++sSetBmpCalls;
+                return (w->q[7] == 0x0000000200000001ULL && w->q[8] == 0)
+                    ? kTriglavPlugInCallResultSuccess
+                    : kTriglavPlugInCallResultFailed;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API createBmp(TriglavPlugInBitmapObject* out,
+                                                                 TriglavPlugInInt w, TriglavPlugInInt h,
+                                                                 TriglavPlugInInt ch, TriglavPlugInInt) {
+                auto* b = new MockBmp();
+                b->w = w; b->h = h;
+                b->data.assign(static_cast<size_t>(w) * h * ch, 0);
+                *out = reinterpret_cast<TriglavPlugInBitmapObject>(b);
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API releaseBmp(TriglavPlugInBitmapObject bmp) {
+                delete reinterpret_cast<MockBmp*>(bmp);
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getAddr(TriglavPlugInPtr* out, TriglavPlugInBitmapObject bmp,
+                                                               const TriglavPlugInPoint*) {
+                *out = reinterpret_cast<MockBmp*>(bmp)->data.data();
+                return kTriglavPlugInCallResultSuccess;
+            }
+            static TriglavPlugInInt TRIGLAV_PLUGIN_API getRowBytes(TriglavPlugInInt* out, TriglavPlugInBitmapObject bmp) {
+                *out = reinterpret_cast<MockBmp*>(bmp)->w * 4;
+                return kTriglavPlugInCallResultSuccess;
+            }
+        };
+
+        TriglavPlugInOffscreenService offSvc{};
+        offSvc.createPlaneProc        = &UdmTriglav::createPlane;
+        offSvc.releaseProc            = &UdmTriglav::releasePlane;
+        offSvc.getWidthProc           = &UdmTriglav::getWidth;
+        offSvc.getHeightProc          = &UdmTriglav::getHeight;
+        offSvc.getRGBChannelIndexProc = &UdmTriglav::getRgbIdx;
+        offSvc.getBitmapProc          = &UdmTriglav::getBitmap;
+        offSvc.setBitmapProc          = &UdmTriglav::setBitmap;
+
+        TriglavPlugInBitmapService bmpSvc{};
+        bmpSvc.createProc      = &UdmTriglav::createBmp;
+        bmpSvc.releaseProc     = &UdmTriglav::releaseBmp;
+        bmpSvc.getAddressProc  = &UdmTriglav::getAddr;
+        bmpSvc.getRowBytesProc = &UdmTriglav::getRowBytes;
+
+        direct.initServices(&offSvc, &bmpSvc);
+        direct.setLayerOffscreenOffsetForTest(0x88);
+
+        struct alignas(8) MockOffscreen { uint8_t bytes[0x80]{}; };
+        struct alignas(8) MockLayer { uint8_t bytes[0x200]{}; };
+        MockOffscreen mockOff{};
+        MockCtrlBlock offCtrl{ sCtrlVt, 10, 10 };
+        MockLayer mockLayer{};
+        MockCtrlBlock layerCtrl{ sCtrlVt, 10, 10 };
+        const uintptr_t offAddr = reinterpret_cast<uintptr_t>(&mockOff);
+        const uintptr_t offCtrlAddr = reinterpret_cast<uintptr_t>(&offCtrl);
+        std::memcpy(mockLayer.bytes + 0x88, &offAddr, sizeof(offAddr));
+        std::memcpy(mockLayer.bytes + 0x90, &offCtrlAddr, sizeof(offCtrlAddr));
+
+        std::vector<uint8_t> patch(16 * 16 * 4, 255);
+        const bool wroteOk = direct.writeNativeLayerRectRGBA(
+            reinterpret_cast<uintptr_t>(&mockLayer), reinterpret_cast<uintptr_t>(&layerCtrl),
+            64, 64, 0, 0, 16, 16, patch.data(), /*notify=*/false, /*assumeAliveOnMainThread=*/true);
+        EXPECT(wroteOk && sSetBmpCalls == 1 &&
+               sObservedQ7 == 0x0000000200000001ULL && sObservedQ8 == 0,
+               "Plane wrapper flags (q[7]=0x600000001, q[8]=1) do not leak into raster layer read/write wrappers");
+
+        // --- 55b: Dynamic resolveActiveDocController when doc slot shifts from +0x1D0 to +0x1E8 ---
+        struct alignas(8) MockApp { uint8_t bytes[0x1200]{}; };
+        struct alignas(8) MockDoc { uint8_t bytes[0x100]{}; };
+        static MockDoc sMockDoc{};
+        static MockLayer sMockCurLayer{};
+        static MockCtrlBlock sDocCtrl{ sCtrlVt, 10, 10 };
+        static MockCtrlBlock sCurLayerCtrl{ sCtrlVt, 10, 10 };
+        static void* sNotifiedOwner = nullptr;
+        static void* sNotifiedLayer = nullptr;
+        sNotifiedOwner = nullptr;
+        sNotifiedLayer = nullptr;
+
+        auto mockGetLayer = [](void* doc, CspDirectRasterBridge::SharedInfo* out) -> CspDirectRasterBridge::SharedInfo* {
+            if (doc == &sMockDoc) {
+                sCurLayerCtrl.strong++;
+                out->object  = reinterpret_cast<uint8_t*>(&sMockCurLayer);
+                out->control = &sCurLayerCtrl;
+            } else {
+                out->object  = nullptr;
+                out->control = nullptr;
+            }
+            return out;
+        };
+        auto mockNotifyChange = [](CspDirectRasterBridge::SharedInfo* owner,
+                                   CspDirectRasterBridge::SharedInfo* layer) {
+            sNotifiedOwner = owner ? owner->object : nullptr;
+            sNotifiedLayer = layer ? layer->object : nullptr;
+        };
+
+        MockApp mockApp{};
+        // Leave app + 0x1D0 null; place active doc SharedInfo at shifted offset app + 0x1E8
+        const uintptr_t docObjAddr  = reinterpret_cast<uintptr_t>(&sMockDoc);
+        const uintptr_t docCtrlAddr = reinterpret_cast<uintptr_t>(&sDocCtrl);
+        std::memcpy(mockApp.bytes + 0x1E8, &docObjAddr, sizeof(docObjAddr));
+        std::memcpy(mockApp.bytes + 0x1F0, &docCtrlAddr, sizeof(docCtrlAddr));
+
+        uintptr_t controllerRootStorage[2] = { reinterpret_cast<uintptr_t>(&mockApp), 0 };
+        direct.initCspPointers(controllerRootStorage, mockGetLayer, mockNotifyChange);
+
+        const bool notifiedOk = direct.notifyLayerChangedOnMainThread(
+            reinterpret_cast<uintptr_t>(&mockLayer), reinterpret_cast<uintptr_t>(&layerCtrl),
+            /*assumeAliveOnMainThread=*/true);
+        EXPECT(notifiedOk && sNotifiedOwner == &sMockDoc && sNotifiedLayer == &mockLayer,
+               "resolveActiveDocController dynamically discovered shifted doc slot (+0x1E8) and triggered NotifyChange");
+
+        // --- 55c: Dynamic app_list_scan viewport resolution when GetCtrl == nullptr ---
+        // Create a tiny visible popup window owned by this process so resolveViewScreenRect validates it
+        WNDCLASSW wc{};
+        wc.lpfnWndProc   = DefWindowProcW;
+        wc.hInstance     = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"CspPaleteaViewportTestWnd";
+        RegisterClassW(&wc);
+        HWND testHwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"",
+            WS_POPUP | WS_VISIBLE, -3000, -3000, 320, 240,
+            nullptr, nullptr, wc.hInstance, nullptr);
+        EXPECT(testHwnd != nullptr && IsWindowVisible(testHwnd), "Created visible offscreen test HWND");
+
+        struct alignas(8) MockPlatWin { uint8_t bytes[0x100]{}; };
+        struct alignas(8) MockWinImpl { uint8_t bytes[0x80]{}; };
+        struct alignas(8) MockCanvasView { uint8_t bytes[0x100]{}; };
+        struct alignas(8) MockScrollView { uint8_t bytes[0x80]{}; };
+        struct alignas(8) MockUrCtrl { uint8_t bytes[0x100]{}; };
+        struct alignas(8) MockListNode {
+            uintptr_t next = 0;
+            uintptr_t prev = 0;
+            uintptr_t obj  = 0;
+            uintptr_t ctrl = 0;
+        };
+
+        MockPlatWin platWin{};
+        std::memcpy(platWin.bytes + 0xD0, &testHwnd, sizeof(testHwnd));
+        MockWinImpl winImpl{};
+        const uintptr_t platWinAddr = reinterpret_cast<uintptr_t>(&platWin);
+        std::memcpy(winImpl.bytes + 0x20, &platWinAddr, sizeof(platWinAddr));
+        MockCtrlBlock winImplCtrl{ sCtrlVt, 10, 10 };
+
+        static MockCanvasView sCanvasView{};
+        static MockCtrlBlock  sCanvasViewCtrl{ sCtrlVt, 10, 10 };
+        const uintptr_t winImplAddr = reinterpret_cast<uintptr_t>(&winImpl);
+        const uintptr_t winImplCtrlAddr = reinterpret_cast<uintptr_t>(&winImplCtrl);
+        // PWView + 0x18/+0x20 -> Path B direct PWWindowImpl weak_ptr
+        std::memcpy(sCanvasView.bytes + 0x18, &winImplAddr, sizeof(winImplAddr));
+        std::memcpy(sCanvasView.bytes + 0x20, &winImplCtrlAddr, sizeof(winImplCtrlAddr));
+
+        static MockScrollView sScrollView{};
+        static MockCtrlBlock  sScrollViewCtrl{ sCtrlVt, 10, 10 };
+        MockUrCtrl urCtrl{};
+        MockCtrlBlock urCtrlBlock{ sCtrlVt, 10, 10 };
+        const uintptr_t svAddr     = reinterpret_cast<uintptr_t>(&sScrollView);
+        const uintptr_t svCtrlAddr = reinterpret_cast<uintptr_t>(&sScrollViewCtrl);
+        std::memcpy(urCtrl.bytes + 0x38, &svAddr, sizeof(svAddr));
+        std::memcpy(urCtrl.bytes + 0x40, &svCtrlAddr, sizeof(svCtrlAddr));
+
+        // Build MSVC std::list<shared_ptr<URCanvasController>> at non-CSP5.0 offset app + 0x520
+        MockListNode sentinel{};
+        MockListNode node{};
+        sentinel.next = reinterpret_cast<uintptr_t>(&node);
+        sentinel.prev = reinterpret_cast<uintptr_t>(&node);
+        node.next     = reinterpret_cast<uintptr_t>(&sentinel);
+        node.prev     = reinterpret_cast<uintptr_t>(&sentinel);
+        node.obj      = reinterpret_cast<uintptr_t>(&urCtrl);
+        node.ctrl     = reinterpret_cast<uintptr_t>(&urCtrlBlock);
+
+        const uintptr_t sentinelAddr = reinterpret_cast<uintptr_t>(&sentinel);
+        const uintptr_t listSize     = 1;
+        std::memcpy(mockApp.bytes + 0x520, &sentinelAddr, sizeof(sentinelAddr));
+        std::memcpy(mockApp.bytes + 0x528, &listSize, sizeof(listSize));
+
+        auto mockGetViewFromDoc = [](CspDirectRasterBridge::SharedInfo* out,
+                                     CspDirectRasterBridge::SharedInfo* scrollArg) -> CspDirectRasterBridge::SharedInfo* {
+            if (scrollArg && scrollArg->object == reinterpret_cast<uint8_t*>(&sScrollView)) {
+                sCanvasViewCtrl.strong++;
+                out->object  = reinterpret_cast<uint8_t*>(&sCanvasView);
+                out->control = &sCanvasViewCtrl;
+            } else {
+                out->object  = nullptr;
+                out->control = nullptr;
+            }
+            return out;
+        };
+        auto mockGetViewRect = [](void*, RECT* outRc) {
+            outRc->left = 0; outRc->top = 0; outRc->right = 320; outRc->bottom = 240;
+        };
+        auto mockWinToCanvas = [](double* outPt, CspDirectRasterBridge::SharedInfo*, double* inPt) -> double* {
+            // Simulate 200% zoom (1 window px = 0.5 canvas px) + pan offset (100, 50)
+            outPt[0] = 100.0 + inPt[0] * 0.5;
+            outPt[1] =  50.0 + inPt[1] * 0.5;
+            return outPt;
+        };
+
+        direct.initViewportBridge(mockGetViewFromDoc, mockGetViewRect, mockWinToCanvas,
+                                  /*getControllerForItem=*/nullptr, 0x318);
+        const bool vpOk = direct.refreshViewportTransformOnMainThread(testHwnd);
+        CspViewportTransform vp{};
+        const bool hasVp = direct.getLatestViewportTransform(vp);
+        double cx = 0.0, cy = 0.0;
+        const bool mapOk = hasVp && vp.screenToCanvas(vp.viewScreenRect.left + 80.0,
+                                                      vp.viewScreenRect.top  + 40.0, cx, cy);
+        EXPECT(vpOk && hasVp && mapOk &&
+               std::abs(cx - 140.0) < 0.01 && std::abs(cy - 70.0) < 0.01,
+               "app_list_scan dynamically located URCanvasController list at shifted offset (+0x520) with GetCtrl=null and fitted exact 200% zoom viewport transform!");
+
+        if (testHwnd) DestroyWindow(testHwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        direct.resetLearnedOffsetsForTest();
+        direct.setCspPtrsReadyForTest(false);
+    }
+
     std::cout << "=== ALL TESTS PASSED! ===\n";
     return 0;
 }

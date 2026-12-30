@@ -98,6 +98,12 @@ void TeaDrawWindow::flushDeferredRemoteLayerDirect(uint32_t roomLayerId) {
             }
             ++b.writeSeq;
         } else {
+            static std::atomic<int> flushFailLogs{0};
+            if (flushFailLogs.fetch_add(1) < 5) {
+                writeUiLog("flushDeferredRemoteLayerDirect writeNativeLayerRectRGBA failed for layerId=" +
+                           std::to_string(roomLayerId) + " rect=(" + std::to_string(rx) + "," +
+                           std::to_string(ry) + "," + std::to_string(rw) + "x" + std::to_string(rh) + ")");
+            }
             std::lock_guard<std::mutex> lk(directSyncMutex_);
             queueFailedRemoteWriteLocked(roomLayerId, static_cast<uint16_t>(rx), static_cast<uint16_t>(ry),
                                          static_cast<uint16_t>(rw), static_cast<uint16_t>(rh), 1);
@@ -657,6 +663,10 @@ void TeaDrawWindow::syncDirectNativeLayers() {
             const bool isSameOldDoc = (preAutoOpenDocRootPtr_ != 0 && curRoot == preAutoOpenDocRootPtr_);
             if (curRoot == 0 || !sizeMatches || isSameOldDoc) {
                 docBindingBlocked_ = true;
+                writeUiLog("docBindingBlocked: curRoot=" + std::to_string(curRoot) +
+                           " preRoot=" + std::to_string(preAutoOpenDocRootPtr_) +
+                           " curSize=" + std::to_string(curW) + "x" + std::to_string(curH) +
+                           " wantSize=" + std::to_string(cw) + "x" + std::to_string(ch));
                 lastSyncText_ = "等待 " + std::to_string(cw) + "×" + std::to_string(ch) + " 画布";
                 toastText_    = "请手动新建 " + std::to_string(cw) + "×" + std::to_string(ch) + " 画布";
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2299,6 +2309,10 @@ void TeaDrawWindow::applyRemoteDirtyRectsToDirectCsp() {
                 // If temporarily missing (e.g. local Ctrl+Z just popped a teammate's layer that will auto-restore),
                 // requeue all rects so no remote strokes are ever dropped!
                 if (!native.isNativeLayerAlive(nPtr, nCtrl)) {
+                    static std::atomic<int> deadLogs{0};
+                    if (deadLogs.fetch_add(1) < 5) {
+                        writeUiLog("applyRemoteDirtyRects: layer not alive rid=" + std::to_string(rid));
+                    }
                     std::lock_guard<std::mutex> lk(directSyncMutex_);
                     for (const auto& bi : *batch) {
                         queueFailedRemoteWriteLocked(rid, bi.x, bi.y, bi.w, bi.h, 1);
@@ -2343,7 +2357,18 @@ void TeaDrawWindow::applyRemoteDirtyRectsToDirectCsp() {
 
                 // Single NotifyChange for the entire batch on this layer!
                 if (!succeededIdx.empty() && nCtrl != 0) {
-                    direct.notifyLayerChangedOnMainThread(nPtr, nCtrl, true);
+                    const bool notifyOk = direct.notifyLayerChangedOnMainThread(nPtr, nCtrl, true);
+                    static std::atomic<bool> loggedFirstRemoteWrite{false};
+                    if (!loggedFirstRemoteWrite.exchange(true)) {
+                        writeUiLog("firstRemoteWrite ok: layerId=" + std::to_string(rid) +
+                                   " rects=" + std::to_string(succeededIdx.size()) +
+                                   " notify=" + std::to_string(notifyOk ? 1 : 0));
+                    } else if (!notifyOk) {
+                        static std::atomic<int> notifyFailLogs{0};
+                        if (notifyFailLogs.fetch_add(1) < 5) {
+                            writeUiLog("notifyLayerChangedOnMainThread failed for layerId=" + std::to_string(rid));
+                        }
+                    }
 
                     // Commit lastSyncedTiles baseline ONLY AFTER CSP write succeeded!
                     std::lock_guard<std::mutex> lk(directSyncMutex_);

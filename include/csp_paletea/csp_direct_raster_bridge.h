@@ -105,6 +105,13 @@ public:
     bool isServicesReadyForTest() const { return servicesReady_.load() && wrapperVtable_.load() != 0; }
     void setLayerOffscreenOffsetForTest(int offset) { layerOffscreenOffset_.store(offset, std::memory_order_relaxed); }
     void setWrapperVtableForTest(uintptr_t vt) { wrapperVtable_.store(vt, std::memory_order_relaxed); }
+    void resetLearnedOffsetsForTest() {
+        layerOffscreenOffset_.store(-1, std::memory_order_relaxed);
+        layerMaskOffset_.store(-1, std::memory_order_relaxed);
+        learnedDocCtrlOffset_.store(-1, std::memory_order_relaxed);
+        learnedCtrlListOffset_.store(-1, std::memory_order_relaxed);
+        viewportFirstLogged_.store(false, std::memory_order_relaxed);
+    }
     void setCspPtrsReadyForTest(bool ready) { cspPtrsReady_.store(ready, std::memory_order_relaxed); }
 
     // Returns true if layerObj is a genuine writable native CSP raster layer of (canvasW x canvasH)
@@ -190,6 +197,7 @@ private:
     bool resolveLayerMaskOffscreen(uintptr_t layerObj, uint16_t canvasW, uint16_t canvasH,
                                    uintptr_t mainOffPtr, uintptr_t& outMaskPtr, uintptr_t& outMaskCtrl);
     void buildWrapper(TriglavOffscreenWrapper& wrap, uintptr_t offPtr, uintptr_t offCtrl, bool writable) const;
+    bool resolveActiveDocController(void*& outObj, void*& outCtrl);
 
     static void Retain(const SharedInfo& ref);
     static void Release(const SharedInfo& ref);
@@ -201,6 +209,8 @@ private:
     std::atomic<uintptr_t>        wrapperVtable_{0};
     std::atomic<int>              layerOffscreenOffset_{-1};
     std::atomic<int>              layerMaskOffset_{-1};
+    std::atomic<int>              learnedDocCtrlOffset_{-1};
+    std::atomic<int>              learnedCtrlListOffset_{-1};
 
     const void*                   controllerRoot_  = nullptr;
     GetLayerFn                    getLayer_        = nullptr;

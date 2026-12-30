@@ -20,24 +20,54 @@ void writeDirectLog(const std::string& msg) {
     if (ofs) ofs << "[DirectRaster] " << msg << "\n";
 }
 
-bool readControllerRoot(const void* controllerRoot, void*& outObj, void*& outCtrl) {
-    if (!controllerRoot || !CspNativeBridge::isPtrValid(reinterpret_cast<uintptr_t>(controllerRoot), 8)) {
-        return false;
-    }
-    uintptr_t app = *reinterpret_cast<const uintptr_t*>(controllerRoot);
-    if (!app || !CspNativeBridge::isPtrValid(app + 0x1D0, 16)) return false;
-    outObj  = *reinterpret_cast<void* const*>(app + 0x1D0);
-    outCtrl = *reinterpret_cast<void* const*>(app + 0x1D8);
-    if (!outObj || !outCtrl) return false;
-    return CspNativeBridge::isPtrValid(reinterpret_cast<uintptr_t>(outObj), 0x108) &&
-           CspNativeBridge::isPtrValid(reinterpret_cast<uintptr_t>(outCtrl), 16);
-}
-
 bool safeReadPair(uintptr_t addr, uintptr_t& outFirst, uintptr_t& outSecond) {
     __try {
         outFirst  = *reinterpret_cast<const uintptr_t*>(addr);
         outSecond = *reinterpret_cast<const uintptr_t*>(addr + 8);
         return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool safeCheckPointerAtOffsetRange(uintptr_t baseObj, int maxOff, uintptr_t needle) {
+    if (baseObj <= 0x10000000ULL || needle <= 0x10000000ULL) return false;
+    __try {
+        for (int off = 0; off <= maxOff; off += 8) {
+            if (!CspNativeBridge::isPtrValid(baseObj + off, 8)) break;
+            if (*reinterpret_cast<const uintptr_t*>(baseObj + off) == needle) return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool safeValidateDocWithGetLayer(CspDirectRasterBridge::GetLayerFn getLayerFn, void* docObj) {
+    if (!getLayerFn || !docObj) return false;
+    __try {
+        CspDirectRasterBridge::SharedInfo tmp{};
+        getLayerFn(docObj, &tmp);
+        const bool ok = (tmp.object != nullptr && tmp.control != nullptr &&
+                         CspNativeBridge::isPtrValid(reinterpret_cast<uintptr_t>(tmp.object), 0x80) &&
+                         CspNativeBridge::isPtrValid(reinterpret_cast<uintptr_t>(tmp.control), 16));
+        if (tmp.control) {
+            uintptr_t ctrlAddr = reinterpret_cast<uintptr_t>(tmp.control);
+            if (CspNativeBridge::isPtrValid(ctrlAddr, 16)) {
+                auto* ctrl = static_cast<uint8_t*>(tmp.control);
+                if (InterlockedDecrement(reinterpret_cast<LONG*>(ctrl + 8)) == 0) {
+                    using ReleaseFn = void (*)(void*);
+                    const auto* vt = *reinterpret_cast<ReleaseFn**>(ctrl);
+                    if (vt && CspNativeBridge::isPtrValid(reinterpret_cast<uintptr_t>(vt), 24)) {
+                        vt[1](ctrl);
+                        if (InterlockedDecrement(reinterpret_cast<LONG*>(ctrl + 12)) == 0) {
+                            vt[2](ctrl);
+                        }
+                    }
+                }
+            }
+        }
+        return ok;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -397,7 +427,66 @@ void CspDirectRasterBridge::buildWrapper(TriglavOffscreenWrapper& wrap,
     wrap.q[1] = 1ULL; // refcount = 1
     wrap.q[2] = offPtr;
     wrap.q[3] = offCtrl;
+    // Note: createPlaneProc wrappers carry plane-only flags (q[7]=0x600000001, q[8]=1), which MUST NOT
+    // be copied onto raster layer offscreens; layer offscreens use q[7]=0x100000001 (read) / 0x200000001 (write)
+    // and q[8]=0 across CSP 5.x and UDM 3.x!
     wrap.q[7] = writable ? 0x0000000200000001ULL : 0x0000000100000001ULL;
+}
+
+bool CspDirectRasterBridge::resolveActiveDocController(void*& outObj, void*& outCtrl) {
+    outObj = nullptr;
+    outCtrl = nullptr;
+    if (!controllerRoot_ || !CspNativeBridge::isPtrValid(reinterpret_cast<uintptr_t>(controllerRoot_), 8)) {
+        return false;
+    }
+    uintptr_t app = 0, dummy = 0;
+    if (!safeReadPair(reinterpret_cast<uintptr_t>(controllerRoot_), app, dummy) || app <= 0x10000000ULL) {
+        return false;
+    }
+
+    auto readAt = [&](int off, bool verifyWithGetLayer) -> bool {
+        if (!CspNativeBridge::isPtrValid(app + off, 16)) return false;
+        uintptr_t obj = 0, ctrl = 0;
+        if (!safeReadPair(app + off, obj, ctrl)) return false;
+        if (obj <= 0x10000000ULL || ctrl <= 0x10000000ULL || (obj & 7ULL) || (ctrl & 7ULL)) return false;
+        if (!CspNativeBridge::isPtrValid(obj, 0x108) || !CspNativeBridge::isPtrValid(ctrl, 16)) return false;
+        if (verifyWithGetLayer && getLayer_) {
+            if (!safeValidateDocWithGetLayer(getLayer_, reinterpret_cast<void*>(obj))) {
+                return false;
+            }
+        }
+        outObj  = reinterpret_cast<void*>(obj);
+        outCtrl = reinterpret_cast<void*>(ctrl);
+        return true;
+    };
+
+    const int cachedOff = learnedDocCtrlOffset_.load(std::memory_order_acquire);
+    if (cachedOff >= 0) {
+        return readAt(cachedOff, false);
+    }
+
+    // Fast path: standard +0x1D0 offset across CSP 3.x / 4.x / 5.x (verified via getLayer_)
+    if (readAt(0x1D0, true)) {
+        learnedDocCtrlOffset_.store(0x1D0, std::memory_order_release);
+        return true;
+    }
+
+    // Dynamic fallback scan if a host build (e.g. older UDM/CSP) shifted the active document slot
+    if (getLayer_) {
+        for (int off = 0x100; off <= 0x300; off += 8) {
+            if (off == 0x1D0) continue;
+            if (readAt(off, true)) {
+                learnedDocCtrlOffset_.store(off, std::memory_order_release);
+                std::ostringstream oss;
+                oss << "Learned active doc controller offset dynamically via GetLayer: +0x" << std::hex << off;
+                writeDirectLog(oss.str());
+                return true;
+            }
+        }
+    }
+
+    // Final non-validated fallback to +0x1D0
+    return readAt(0x1D0, false);
 }
 
 bool CspDirectRasterBridge::resolveLayerOffscreen(uintptr_t layerObj, uint16_t canvasW, uint16_t canvasH,
@@ -759,7 +848,7 @@ bool CspDirectRasterBridge::notifyLayerChangedOnMainThread(uintptr_t layerObj, u
     if (!assumeAliveOnMainThread && !CspNativeBridge::instance().isNativeLayerAlive(layerObj, layerCtrl)) return false;
     void* ctrlObj = nullptr;
     void* ctrlRef = nullptr;
-    if (!readControllerRoot(controllerRoot_, ctrlObj, ctrlRef)) return false;
+    if (!resolveActiveDocController(ctrlObj, ctrlRef)) return false;
 
     __try {
         SharedInfo ownerArg{static_cast<uint8_t*>(ctrlObj), ctrlRef};
@@ -1418,59 +1507,125 @@ bool CspDirectRasterBridge::refreshViewportTransformOnMainThread(HWND cspMainHwn
 
     // *controllerRoot_ points to the PWKeyboardDispatcher subobject inside PWShelfT<PWCanvasModel>
     // (at PWShelfT + 0x148 on CSP 5.0, since activeCanvasItem is at PWShelfT + 0x318 and app + 0x1D0!).
-    const uintptr_t shelfDelta = (activeItemOffset_ >= 0x1D0u) ? static_cast<uintptr_t>(activeItemOffset_ - 0x1D0u) : 0x148ULL;
+    void* activeDocObj = nullptr;
+    void* activeDocCtrl = nullptr;
+    const bool hasActiveDoc = resolveActiveDocController(activeDocObj, activeDocCtrl);
+    const uintptr_t activeItemObj  = reinterpret_cast<uintptr_t>(activeDocObj);
+    const uintptr_t activeItemCtrl = reinterpret_cast<uintptr_t>(activeDocCtrl);
+
+    const uint32_t docOff = (learnedDocCtrlOffset_.load(std::memory_order_acquire) >= 0)
+        ? static_cast<uint32_t>(learnedDocCtrlOffset_.load(std::memory_order_acquire))
+        : 0x1D0u;
+    const uintptr_t shelfDelta = (activeItemOffset_ >= docOff)
+        ? static_cast<uintptr_t>(activeItemOffset_ - docOff)
+        : 0x148ULL;
     const uintptr_t shelf = (app > shelfDelta + 0x10000000ULL) ? (app - shelfDelta) : 0ULL;
 
     // Primary path: PWShelfT<PWCanvasModel>::GetControllerForItem(shelf, &urCtrl, &activeCanvasItem)
     //   -> URCanvasController (+0x38) -> PWScrollView -> GetViewFromScrollView -> PWCanvasView!
-    if (getControllerForItem_ && shelf != 0 &&
-        CspNativeBridge::isPtrValid(shelf, activeItemOffset_ + 16) &&
-        CspNativeBridge::isPtrValid(app + 0x1D0, 16)) {
-        uintptr_t itemObj = 0, itemCtrl = 0;
-        if (safeReadPair(app + 0x1D0, itemObj, itemCtrl)) {
-            SharedInfo urCtrl{};
-            if (safeCallGetControllerForItem(getControllerForItem_, shelf, itemObj, itemCtrl, urCtrl)) {
-                ++diagCtrlsFound;
-                SharedInfo view{};
-                if (tryExtractCanvasViewFromController(getViewFromDoc_,
-                                                       reinterpret_cast<uintptr_t>(urCtrl.object),
-                                                       view, usedScrollOff)) {
-                    if (evaluateCanvasView(view, result, methodTag)) {
-                        pathTag = "shelf_active_ctrl";
-                    }
-                    Release(view);
+    if (getControllerForItem_ && hasActiveDoc && shelf != 0 &&
+        CspNativeBridge::isPtrValid(shelf, activeItemOffset_ + 16)) {
+        SharedInfo urCtrl{};
+        if (safeCallGetControllerForItem(getControllerForItem_, shelf, activeItemObj, activeItemCtrl, urCtrl)) {
+            ++diagCtrlsFound;
+            SharedInfo view{};
+            if (tryExtractCanvasViewFromController(getViewFromDoc_,
+                                                   reinterpret_cast<uintptr_t>(urCtrl.object),
+                                                   view, usedScrollOff)) {
+                if (evaluateCanvasView(view, result, methodTag)) {
+                    pathTag = "shelf_active_ctrl";
                 }
-                Release(urCtrl);
+                Release(view);
+            }
+            Release(urCtrl);
+        }
+    }
+
+    auto tryWalkControllerListAt = [&](uintptr_t listHeadAddr, const char* tagName) -> bool {
+        if (listHeadAddr <= 0x10000000ULL || !CspNativeBridge::isPtrValid(listHeadAddr, 16)) return false;
+        uintptr_t sentinel = 0, listSize = 0;
+        if (!safeReadPair(listHeadAddr, sentinel, listSize)) return false;
+        if (listSize == 0 || listSize > 64 || sentinel <= 0x10000000ULL || (sentinel & 7ULL) != 0) return false;
+        if (!CspNativeBridge::isPtrValid(sentinel, 16)) return false;
+
+        uintptr_t firstNode = 0, lastNode = 0;
+        if (!safeReadPair(sentinel, firstNode, lastNode)) return false;
+        if (firstNode <= 0x10000000ULL || firstNode == sentinel || (firstNode & 7ULL) != 0) return false;
+        if (!CspNativeBridge::isPtrValid(firstNode, 32)) return false;
+        uintptr_t firstNext = 0, firstPrev = 0;
+        if (!safeReadPair(firstNode, firstNext, firstPrev) || firstPrev != sentinel) return false;
+
+        // Collect all plausible controller objects from this MSVC std::list<shared_ptr<URCanvasController>>
+        std::vector<uintptr_t> ctrlObjs;
+        ctrlObjs.reserve(static_cast<size_t>(std::min<uint64_t>(listSize, 32)));
+        uintptr_t node = firstNode;
+        const int maxHops = static_cast<int>(std::min<uint64_t>(listSize, 32));
+        for (int hops = 0; hops < maxHops && node > 0x10000000ULL && node != sentinel; ++hops) {
+            if (!CspNativeBridge::isPtrValid(node, 32)) break;
+            uintptr_t urObj = 0, urCtrl = 0;
+            if (safeReadPair(node + 0x10, urObj, urCtrl) && isPlausibleSharedInfo(urObj, urCtrl)) {
+                ctrlObjs.push_back(urObj);
+            }
+            uintptr_t nextNode = 0, dummyPrev = 0;
+            if (!safeReadPair(node, nextNode, dummyPrev)) break;
+            node = nextNode;
+        }
+        if (ctrlObjs.empty()) return false;
+
+        // If multiple tabs are open, prioritize the controller referencing the active document!
+        if (ctrlObjs.size() > 1 && activeItemObj != 0) {
+            for (size_t i = 0; i < ctrlObjs.size(); ++i) {
+                if (safeCheckPointerAtOffsetRange(ctrlObjs[i], 0x240, activeItemObj)) {
+                    if (i != 0) std::swap(ctrlObjs[0], ctrlObjs[i]);
+                    break;
+                }
+            }
+        }
+
+        for (uintptr_t urObj : ctrlObjs) {
+            ++diagCtrlsFound;
+            SharedInfo view{};
+            if (tryExtractCanvasViewFromController(getViewFromDoc_, urObj, view, usedScrollOff)) {
+                const bool ok = evaluateCanvasView(view, result, methodTag);
+                Release(view);
+                if (ok) {
+                    pathTag = tagName;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // Fallback 1: Cached dynamically learned controller-list offset inside app (O(1) on UDM 3.x / shifted builds!)
+    int usedListOff = -1;
+    const int cachedListOff = learnedCtrlListOffset_.load(std::memory_order_acquire);
+    if (!result.valid && cachedListOff >= 0) {
+        if (tryWalkControllerListAt(app + static_cast<uintptr_t>(cachedListOff), "app_list_cached")) {
+            usedListOff = cachedListOff;
+        }
+    }
+
+    // Fallback 2: Classic CSP 5.0 PWShelfT controller list at shelf + 0x7F8
+    if (!result.valid && diagCtrlsFound == 0 && shelf != 0) {
+        if (tryWalkControllerListAt(shelf + 0x7F8, "shelf_list_walk")) {
+            if (shelf + 0x7F8 >= app && (shelf + 0x7F8 - app) <= 0x1000ULL) {
+                usedListOff = static_cast<int>(shelf + 0x7F8 - app);
+                learnedCtrlListOffset_.store(usedListOff, std::memory_order_release);
             }
         }
     }
 
-    // Fallback path: ONLY walk PWShelfT's controller list if GetControllerForItem didn't find a controller
-    if (!result.valid && diagCtrlsFound == 0 && shelf != 0 && CspNativeBridge::isPtrValid(shelf + 0x7F8, 8)) {
-        uintptr_t sentinel = 0, listSize = 0;
-        if (safeReadPair(shelf + 0x7F8, sentinel, listSize) &&
-            sentinel > 0x10000000ULL && CspNativeBridge::isPtrValid(sentinel, 16)) {
-            uintptr_t node = 0, prev = 0;
-            if (safeReadPair(sentinel, node, prev)) {
-                for (int hops = 0; hops < 32 && node > 0x10000000ULL && node != sentinel; ++hops) {
-                    if (!CspNativeBridge::isPtrValid(node, 32)) break;
-                    uintptr_t urObj = 0, urCtrl = 0;
-                    if (safeReadPair(node + 0x10, urObj, urCtrl) && isPlausibleSharedInfo(urObj, urCtrl)) {
-                        ++diagCtrlsFound;
-                        SharedInfo view{};
-                        if (tryExtractCanvasViewFromController(getViewFromDoc_, urObj, view, usedScrollOff)) {
-                            const bool ok = evaluateCanvasView(view, result, methodTag);
-                            Release(view);
-                            if (ok) {
-                                pathTag = "shelf_list_walk";
-                                break;
-                            }
-                        }
-                    }
-                    uintptr_t nextNode = 0, dummyPrev = 0;
-                    if (!safeReadPair(node, nextNode, dummyPrev)) break;
-                    node = nextNode;
-                }
+    // Fallback 3: Version-independent scan of PWShelfT/app (+0x08..+0x1000) for std::list<shared_ptr<URCanvasController>>
+    // Handles UDM 3.0.7.0 and other builds where GetCtrl AOB is 0x0 and PWShelfT layout differs from CSP 5.0!
+    if (!result.valid) {
+        for (int off = 0x08; off <= 0x1000; off += 8) {
+            if (off == cachedListOff) continue;
+            if (!CspNativeBridge::isPtrValid(app + static_cast<uintptr_t>(off), 16)) break;
+            if (tryWalkControllerListAt(app + static_cast<uintptr_t>(off), "app_list_scan")) {
+                usedListOff = off;
+                learnedCtrlListOffset_.store(off, std::memory_order_release);
+                break;
             }
         }
     }
@@ -1498,8 +1653,11 @@ bool CspDirectRasterBridge::refreshViewportTransformOnMainThread(HWND cspMainHwn
         const double pxPerWin = std::hypot(result.m00, result.m10);
         const double zoomPct  = (pxPerWin > 1e-6) ? (100.0 / pxPerWin) : 0.0;
         std::ostringstream oss;
-        oss << "ViewportTransform LIVE! path=" << pathTag
-            << " scrollOff=+0x" << std::hex << usedScrollOff << std::dec
+        oss << "ViewportTransform LIVE! path=" << pathTag;
+        if (usedListOff >= 0) {
+            oss << " listOff=+0x" << std::hex << usedListOff << std::dec;
+        }
+        oss << " scrollOff=+0x" << std::hex << usedScrollOff << std::dec
             << " method=" << methodTag
             << " view=" << result.viewW << "x" << result.viewH
             << " screen=(" << result.viewScreenRect.left << "," << result.viewScreenRect.top
